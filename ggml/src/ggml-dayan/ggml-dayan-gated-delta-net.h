@@ -690,6 +690,34 @@ static inline void solve_chunk_mat(const GdnChunk & chunk, long & checksum) {
     }
 }
 
+// Zero URAM rows of kVecBytes with the same two-instruction VEC block load_chunks uses, in
+// blocks of at most the row count load_chunks already issues.
+static inline void clear_uram_rows(long offset, long rows) {
+    constexpr long kRowsPerBlock = kInputBytes / kVecBytes;
+    for (long row = 0; row < rows; row += kRowsPerBlock) {
+        const long count = rows - row < kRowsPerBlock ? rows - row : kRowsPerBlock;
+        configure_vec_outer(count);
+        configure_vec_iterator<kVecV0Base>(0, 0, kVecBytes, 0);
+        begin_vec_block(2);
+        __tx_vec_lsu_g2v_broadcast32<0, 0>(0);
+        __tx_vec_lsu_v2u<0, 0>(uram_address(offset + row * kVecBytes));
+        start_vec_block(2, 2, 2, 2, 2);
+        dayan_wait_vec();
+    }
+}
+
+// The single-buffered chunk workspace (state, R, O, KK, KQ, prefix sums) is written by MAT only
+// for the chunk's rows and columns, but the VEC steps work on all 64 lanes.  Clear it once per
+// launch so a task's first chunk, when it has fewer than kChunkTokens rows, never computes with
+// URAM left by an earlier kernel (which made the attention output depend on the previous
+// workload, and could be Inf/NaN).
+static_assert(kChunkState % kVecBytes == 0 && (kChunkLower - kChunkState) % kVecBytes == 0 &&
+              kChunkKQ % kVecBytes == 0 && (kChunkTokens * kChunkStride) % kVecBytes == 0,
+              "GDN chunk workspace is not VEC-row aligned");
+static inline void clear_chunk_workspace() {
+    clear_uram_rows(kChunkState, (kChunkLower - kChunkState) / kVecBytes);
+}
+
 static inline void issue_chunk_residual(long prepared, uint32_t scale_bits) {
     constexpr long instructions = 10;
     configure_vec_outer(kHeadDim);
@@ -752,12 +780,25 @@ static void prepare_chunks(void * opaque) {
     const auto & pipeline = *static_cast<const GdnPipeline *>(opaque);
     uint64_t phases = 0;
     long checksum = 0;
+    long previous_rows = 0;
     initialize_chunk_mat();
     for (uint64_t generation = 0; generation < pipeline.generations; ++generation) {
         const GdnChunk chunk = gdn_chunk(pipeline, generation);
         const auto input = DAYAN_RESOURCE_MASK(DAYAN_LOCAL_RESOURCE(generation & 1));
         const auto prepared = DAYAN_LOCAL_RESOURCE(2 + (generation & 1));
         gdn_check(dayan_resource_wait(DAYAN_RESOURCE_MASK(prepared), input, phases, 0));
+        // KQ beyond this chunk's rows x rows still holds the previous chunk's inverse
+        // (solve_chunk_mat copies it there), and the O += R * A product reads A rows up to the
+        // next multiple of 16 when rows is not one.  Rows at or above the previous chunk's row
+        // count are untouched identity rows, zero in the lanes read, so only a chunk with fewer
+        // rows than the previous one (e.g. 1-15 tokens after a full chunk) needs KQ cleared; the
+        // launch-time clear covers the first chunk.  Without this such a chunk had wrong
+        // attention output (state stayed correct).  The clear costs a VEC wait, so skip it
+        // whenever it is not needed.
+        if (chunk.rows % 16 != 0 && chunk.rows < previous_rows) {
+            clear_uram_rows(kChunkKQ, kChunkTokens * kChunkStride / kVecBytes);
+        }
+        previous_rows = chunk.rows;
 
         configure_chunk_mat(chunk.rows, chunk.rows, kHeadDim, kHeadStride, kHeadStride, kChunkStride);
         __tx_mat_mm<0>(uram_address(kChunkKK), uram_address(chunk.input + kInputK), uram_address(chunk.input + kInputK));
@@ -819,6 +860,7 @@ static long run_chunked(const DayanGatedDeltaNetConfig * config, const float * q
         *uram_pointer<uint64_t>(kChunkDiag + j * kScalarStride) = ~uint64_t{0} << j;
         *uram_pointer<uint64_t>(kChunkOneHot + j * kScalarStride) = uint64_t{1} << j;
     }
+    clear_chunk_workspace();
 
     dayan_thread_resources_t resources = {};
     resources.lsu_tcsr_count = 1;

@@ -214,7 +214,12 @@ int main() {
         run_case(dayan.get(), cpu.get(), 5, 15, 1, false, 0x35d1cU) != 0 ||
         run_case(dayan.get(), cpu.get(), 1, 17, 1, false, 0x35d1dU) != 0 ||
         run_case(dayan.get(), cpu.get(), 4, 64, 1, false, 0x35d1eU) != 0 ||
+        // A first chunk shorter than 64 tokens right after a launch that left a full chunk's
+        // inverse in URAM: must not read that stale workspace.
+        run_case(dayan.get(), cpu.get(), 5, 25, 1, false, 0x35d2bU, -0.02f, -0.001f) != 0 ||
         run_case(dayan.get(), cpu.get(), 5, 65, 1, false, 0x35d1fU, -0.02f, -0.001f) != 0 ||
+        // A 25-token chunk after a full one, in every head.
+        run_case(dayan.get(), cpu.get(), 16, 89, 1, false, 0x35d2cU) != 0 ||
         run_case(dayan.get(), cpu.get(), 4, 128, 1, false, 0x35d20U) != 0 ||
         run_case(dayan.get(), cpu.get(), 16, 1024, 1, false, 0x35d21U, -0.02f, -0.001f) != 0 ||
         run_case(dayan.get(), cpu.get(), 1, 257, 1, false, 0x35d26U, -0.02f, -0.001f) != 0 ||
