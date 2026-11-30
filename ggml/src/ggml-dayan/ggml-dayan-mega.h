@@ -28,6 +28,11 @@
 #include <cstdint>
 #include <vector>
 
+struct DayanCopyConfig;
+// Prints the run_copy() branch of one copy kernel when GGML_DAYAN_COPY_TRACE is set.
+void ggml_backend_dayan_trace_copy(const char * site, const ggml_tensor * source, const ggml_tensor * output,
+                                   const DayanCopyConfig & config);
+
 struct ggml_backend_dayan_mega_runtime {
     void * context;
     bool   enabled;

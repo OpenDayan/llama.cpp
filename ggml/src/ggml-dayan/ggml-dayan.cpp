@@ -1355,6 +1355,7 @@ static int ggml_backend_dayan_prepare_activation(ggml_backend_dayan_context *   
             npu_kernel_launch_attrs_t attrs;
             ggml_backend_dayan_init_native_launch_attrs(
                 ctx, "activation-cast", ggml_backend_dayan_copy_work_items(config), &attrs);
+            ggml_backend_dayan_trace_copy("activation-cast", activation, nullptr, config);
             status =
                 copy_f32_1c(launch_buffers.config, ggml_backend_dayan_tensor_buffer(activation), device_buffer, &attrs);
         }
@@ -2386,6 +2387,7 @@ static int ggml_backend_dayan_copy_tensor(ggml_backend_dayan_context *          
         npu_kernel_launch_attrs_t attrs;
         ggml_backend_dayan_init_native_launch_attrs(
             ctx, "copy", ggml_backend_dayan_copy_work_items(config), &attrs);
+        ggml_backend_dayan_trace_copy("copy", source, output, config);
         status = copy_f32_1c(buffers.config, ggml_backend_dayan_tensor_buffer(source),
                              ggml_backend_dayan_tensor_buffer(output), &attrs);
         if (status < 0) {

@@ -28,7 +28,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -576,6 +578,61 @@ static bool ggml_backend_dayan_mega_add_ffn(ggml_backend_dayan_mega_parameters *
         dw, tensor_ref{dw, mx ? d.scale_offset : 0}, selected, weights, output);
 }
 
+// GGML_DAYAN_COPY_TRACE=1 prints one line per copy kernel in launch order, naming the
+// branch run_copy() (ggml-dayan-memory.h) takes for it, so the copy entries of a device
+// trace can be told apart.  The branch is worked out here from the same conditions; the
+// device is not asked.  output is null when the destination is a fresh buffer.
+void ggml_backend_dayan_trace_copy(const char * site, const ggml_tensor * source, const ggml_tensor * output,
+                                   const DayanCopyConfig & config) {
+    static const bool    enabled = std::getenv("GGML_DAYAN_COPY_TRACE") != nullptr;
+    static std::atomic<uint64_t> sequence{0};
+    if (!enabled || source == nullptr) {
+        return;
+    }
+    const uint64_t source_bytes = config.source_type == kDayanDataTypeF32 ? 4 : 2;
+    uint64_t       source_span  = source_bytes;
+    for (int dimension = 0; dimension < 4; ++dimension) {
+        source_span += (uint64_t) (config.source_ne[dimension] - 1U) * config.source_nb[dimension];
+    }
+    // Two tensors in different buffers cannot overlap; in one buffer the device's own
+    // test applies to their addresses.
+    const bool shared   = output != nullptr && output->buffer == source->buffer;
+    bool       disjoint = true;
+    if (shared) {
+        const uint64_t from = (uint64_t) (uintptr_t) source->data;
+        const uint64_t to   = (uint64_t) (uintptr_t) output->data;
+        disjoint            = from < to ? to - from >= source_span : from - to >= config.elements * source_bytes;
+    }
+    const bool     same_type = config.source_type == config.destination_type;
+    const bool     to_f32    = config.destination_type == kDayanDataTypeF32;
+    const uint64_t width     = config.source_ne[0];
+    const uint64_t rows      = width != 0 ? config.elements / width : 0;
+    const char *   branch    = "row-tiles";
+    uint64_t       work      = rows * ((width + 8191) / 8192);
+    if (same_type && disjoint) {
+        branch = "tensor-copy";
+        work   = 1;
+    } else if (to_f32 && !same_type) {
+        branch = "lowp-to-f32";
+    } else if (disjoint && config.source_type == kDayanDataTypeF32 && !to_f32 && config.source_nb[0] == 4 &&
+               width != 0 && width % 64 == 0 && width <= 32768 && config.source_nb[1] <= (1ULL << 28) - 1) {
+        const uint64_t tile_rows = 32768 / width;
+        branch                   = "f32-to-lowp-rows";
+        work = (config.source_ne[1] + tile_rows - 1) / tile_rows * config.source_ne[2] * config.source_ne[3];
+    }
+    std::fprintf(stderr,
+                 "dayan-copy-trace seq=%llu site=%s name=%s src=%s dst=%s elements=%llu ne=[%u,%u,%u,%u] "
+                 "nb=[%llu,%llu,%llu,%llu] shared_buffer=%d disjoint=%d branch=%s work=%llu\n",
+                 (unsigned long long) sequence.fetch_add(1), site, output != nullptr ? output->name : source->name,
+                 ggml_type_name(source->type),
+                 config.destination_type == kDayanDataTypeF32 ? "f32" :
+                 config.destination_type == kDayanDataTypeBF16 ? "bf16" : "f16",
+                 (unsigned long long) config.elements, config.source_ne[0], config.source_ne[1], config.source_ne[2],
+                 config.source_ne[3], (unsigned long long) config.source_nb[0], (unsigned long long) config.source_nb[1],
+                 (unsigned long long) config.source_nb[2], (unsigned long long) config.source_nb[3], shared ? 1 : 0,
+                 disjoint ? 1 : 0, branch, (unsigned long long) work);
+}
+
 static bool ggml_backend_dayan_mega_add_copy(ggml_backend_dayan_mega_parameters * parameters,
                                               const ggml_backend_dayan_graph_slot & slot) {
     ggml_tensor *       output = slot.nodes[0];
@@ -591,6 +648,7 @@ static bool ggml_backend_dayan_mega_add_copy(ggml_backend_dayan_mega_parameters 
         config.source_ne[dimension] = (uint32_t) source->ne[dimension];
         config.source_nb[dimension] = source->nb[dimension];
     }
+    ggml_backend_dayan_trace_copy("mega", source, output, config);
     return parameters->add<mega::copy>(config, source, output);
 }
 
