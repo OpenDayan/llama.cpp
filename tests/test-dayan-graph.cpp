@@ -1621,6 +1621,123 @@ static int run_memory_case(ggml_backend_t dayan) {
     return close ? 0 : fail("memory operator numerical comparison failed");
 }
 
+// SET_ROWS with many rows per slice.  pattern 0 writes consecutive destination rows,
+// 1 writes them in reverse, 2 writes blocks of five consecutive rows in shuffled order.
+// The device moves a run of consecutive rows as one range and fetches indices 64 at a
+// time, so the row counts here cross both limits.  The result must match bit for bit.
+static int run_set_rows_run_case(ggml_backend_t dayan, enum ggml_type type, enum ggml_type index_type, int64_t width,
+                                 int64_t rows, int pattern) {
+    constexpr int64_t slices      = 2;
+    constexpr int     graph_size  = 8;
+    const int64_t     target_rows = rows + 40;
+    const size_t      type_bytes  = ggml_type_size(type);
+
+    ggml_init_params params = {
+        /* .mem_size   = */ ggml_tensor_overhead() * graph_size + ggml_graph_overhead_custom(graph_size, false),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return fail("cannot create the SET_ROWS run context");
+    }
+    ggml_tensor * set_dst = ggml_new_tensor_3d(ctx.get(), type, width, target_rows, slices);
+    ggml_tensor * set_src = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, width, rows, slices);
+    ggml_tensor * set_ids = ggml_new_tensor_2d(ctx.get(), index_type, rows, slices);
+    ggml_tensor * set_out = ggml_set_rows(ctx.get(), set_dst, set_src, set_ids);
+    ggml_set_input(set_dst);
+    ggml_set_input(set_src);
+    ggml_set_input(set_ids);
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_build_forward_expand(graph, set_out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), dayan));
+    if (!buffer) {
+        return fail("cannot allocate SET_ROWS run tensors");
+    }
+
+    std::vector<int64_t> ids((size_t) (rows * slices));
+    for (int64_t slice = 0; slice < slices; ++slice) {
+        for (int64_t row = 0; row < rows; ++row) {
+            const int64_t blocks = rows / 5;
+            int64_t       target = 7 + row;
+            if (pattern == 1) {
+                target = target_rows - 1 - row;
+            } else if (pattern == 2 && row < blocks * 5) {
+                // 7 has no common factor with the block counts used below.
+                target = 3 + (row / 5 * 7 + slice) % blocks * 5 + row % 5;
+            }
+            ids[(size_t) (slice * rows + row)] = target;
+        }
+    }
+    std::vector<float>   source((size_t) (width * rows * slices));
+    std::vector<uint8_t> reference((size_t) (width * target_rows * slices) * type_bytes);
+    for (size_t index = 0; index < source.size(); ++index) {
+        source[index] = (float) ((int) (index * 37 % 1021) - 510) / 64.0f;
+    }
+    for (size_t index = 0; index < reference.size(); ++index) {
+        reference[index] = type == GGML_TYPE_F32 ? 0 : (uint8_t) (index % 2 == 0 ? 0x34 : 0x12);
+    }
+    ggml_backend_tensor_set(set_dst, reference.data(), 0, ggml_nbytes(set_dst));
+    ggml_backend_tensor_set(set_src, source.data(), 0, ggml_nbytes(set_src));
+    if (index_type == GGML_TYPE_I32) {
+        std::vector<int32_t> narrow(ids.begin(), ids.end());
+        ggml_backend_tensor_set(set_ids, narrow.data(), 0, ggml_nbytes(set_ids));
+    } else {
+        ggml_backend_tensor_set(set_ids, ids.data(), 0, ggml_nbytes(set_ids));
+    }
+    for (int64_t slice = 0; slice < slices; ++slice) {
+        for (int64_t row = 0; row < rows; ++row) {
+            const int64_t target = ids[(size_t) (slice * rows + row)];
+            for (int64_t column = 0; column < width; ++column) {
+                const float  value  = source[(size_t) ((slice * rows + row) * width + column)];
+                const size_t offset = (size_t) ((slice * target_rows + target) * width + column) * type_bytes;
+                if (type == GGML_TYPE_F32) {
+                    std::memcpy(reference.data() + offset, &value, sizeof(value));
+                } else {
+                    const uint16_t packed = encode_lowp(type, value);
+                    std::memcpy(reference.data() + offset, &packed, sizeof(packed));
+                }
+            }
+        }
+    }
+
+    if (ggml_backend_graph_compute(dayan, graph) != GGML_STATUS_SUCCESS) {
+        return fail("DAYAN SET_ROWS run graph failed");
+    }
+    std::vector<uint8_t> observed(reference.size());
+    ggml_backend_tensor_get(set_out, observed.data(), 0, ggml_nbytes(set_out));
+    uint64_t hash       = 1469598103934665603ULL;
+    int64_t  first_diff = -1;
+    for (size_t index = 0; index < observed.size(); ++index) {
+        hash = (hash ^ observed[index]) * 1099511628211ULL;
+        if (observed[index] != reference[index] && first_diff < 0) {
+            first_diff = (int64_t) index;
+        }
+    }
+    std::printf("SET_ROWS run type=%s ids=%s width=%lld rows=%lld pattern=%d first_diff_byte=%lld hash=%016llx\n",
+                ggml_type_name(type), ggml_type_name(index_type), (long long) width, (long long) rows, pattern,
+                (long long) first_diff, (unsigned long long) hash);
+    return first_diff < 0 ? 0 : fail("SET_ROWS run comparison failed");
+}
+
+static int run_set_rows_run_cases(ggml_backend_t dayan) {
+    for (int pattern = 0; pattern < 3; ++pattern) {
+        if (run_set_rows_run_case(dayan, GGML_TYPE_BF16, GGML_TYPE_I32, 256, 150, pattern) != 0 ||
+            run_set_rows_run_case(dayan, GGML_TYPE_BF16, GGML_TYPE_I64, 130, 150, pattern) != 0 ||
+            run_set_rows_run_case(dayan, GGML_TYPE_F16, GGML_TYPE_I64, 256, 65, pattern) != 0 ||
+            run_set_rows_run_case(dayan, GGML_TYPE_F32, GGML_TYPE_I32, 130, 150, pattern) != 0) {
+            return 1;
+        }
+    }
+    // One row, and a row longer than a tile.
+    return run_set_rows_run_case(dayan, GGML_TYPE_BF16, GGML_TYPE_I64, 256, 1, 0) != 0 ||
+           run_set_rows_run_case(dayan, GGML_TYPE_BF16, GGML_TYPE_I64, 8192 + 256, 5, 0) != 0 ||
+           run_set_rows_run_case(dayan, GGML_TYPE_BF16, GGML_TYPE_I64, 8192 + 256, 5, 1) != 0 ?
+               1 :
+               0;
+}
+
 static int run_empty_memory_case(ggml_backend_t dayan) {
     constexpr int64_t width      = 130;
     constexpr int64_t state_rows = 4;
@@ -2765,6 +2882,9 @@ int main(int argc, char ** argv) {
                run_softmax_clamp_case(dayan.get(), 2051, 33) != 0 ||
                run_rope_case(dayan.get(), cpu.get(), GGML_ROPE_TYPE_MROPE, 1025) != 0 ||
                run_norm_matmul_case(dayan.get(), GGML_TYPE_BF16, 1024, true, 257) != 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "set-rows") == 0) {
+        return run_set_rows_run_cases(dayan.get());
     }
     if (argc == 2 && std::strcmp(argv[1], "norm-span") == 0) {
         return run_norm_span_cases(dayan.get());

@@ -882,6 +882,20 @@ static inline int run_get_rows(const DayanRowsConfig * config, const void * sour
     return 0;
 }
 
+// Indices run_set_rows fetches with one transfer.
+enum : uint32_t { kSetRowsIndexCount = 64 };
+static_assert(kSetRowsIndexCount * sizeof(int64_t) <= NormalizationLayout::kFloatBytes,
+              "SET_ROWS indices exceed their URAM area");
+
+static inline uint64_t set_rows_index(uint64_t uram, uint32_t position, uint32_t type) {
+    const int64_t value = type == kDayanDataTypeI32 ? ((const int32_t *) (uintptr_t) uram)[position] :
+                                                      ((const int64_t *) (uintptr_t) uram)[position];
+    if (value < 0) {
+        DAYAN_PARAMS_ERROR();
+    }
+    return (uint64_t) value;
+}
+
 static inline void run_set_rows(const DayanRowsConfig * config,
                                 const float *           source,
                                 const void *            indices,
@@ -899,42 +913,72 @@ static inline void run_set_rows(const DayanRowsConfig * config,
         DAYAN_PARAMS_ERROR();
     }
 
+    if (config->index_type != kDayanDataTypeI32 && config->index_type != kDayanDataTypeI64) {
+        DAYAN_PARAMS_ERROR();
+    }
+
     configure_normalization_lsu();
     const uint64_t uram       = native_uram(context);
     const uint64_t input_uram = uram + NormalizationLayout::kInput;
     const uint64_t out_uram   = config->destination_type == kDayanDataTypeF32 ? uram + NormalizationLayout::kValue :
                                                                                 uram + NormalizationLayout::kLowp;
-    const uint64_t index_uram = uram + NormalizationLayout::kScalar;
-    const uint64_t row_bytes  = (uint64_t) config->row_elements * memory_type_bytes(config->destination_type);
-    const uint32_t task       = dayan_native_task_id(context);
-    const uint32_t tasks      = dayan_native_task_count(context);
-    const uint64_t tiles      = memory_tile_count(config->row_elements);
-    const uint64_t work_items = (uint64_t) config->rows * tiles;
-    for (uint64_t work = task; work < work_items; work += tasks) {
-        const uint32_t row      = (uint32_t) (work / tiles);
-        const uint32_t offset   = (uint32_t) (work % tiles) * NormalizationLayout::kTileElements;
-        const uint32_t elements = min_int((int) (config->row_elements - offset),
-                                          (int) NormalizationLayout::kTileElements);
-        uint32_t       linear  = row;
-        const uint32_t source1 = linear % config->source_ne[0];
-        linear /= config->source_ne[0];
-        const uint32_t source2  = linear % config->source_ne[1];
-        const uint32_t source3  = linear / config->source_ne[1];
-        const uint64_t index    = source1 + (uint64_t) config->index_ne[0] *
-                                                ((source2 % config->index_ne[1]) +
-                                                 (uint64_t) config->index_ne[1] * (source3 % config->index_ne[2]));
-        const uint64_t selected = memory_read_index(indices, (uint32_t) index, config->index_type, index_uram);
-        const uint64_t destination_index = selected + (uint64_t) config->destination_ne[0] *
-                                                          (source2 + (uint64_t) config->destination_ne[1] * source3);
-        if (selected >= config->destination_ne[0] || destination_index >= config->destination_rows) {
-            DAYAN_PARAMS_ERROR();
+    // The load, the conversion and the store use kInput, kValue and kLowp only, so the
+    // indices can stay in kAux while the rows they select are moved.
+    const uint64_t index_uram        = uram + NormalizationLayout::kAux;
+    const uint32_t index_bytes       = memory_type_bytes(config->index_type);
+    const uint32_t destination_bytes = memory_type_bytes(config->destination_type);
+    const uint64_t row_bytes         = (uint64_t) config->row_elements * destination_bytes;
+    const uint32_t task              = dayan_native_task_id(context);
+    const uint32_t tasks             = dayan_native_task_count(context);
+    // Each worker takes one range of rows.  Neighbouring rows usually go to neighbouring
+    // destination rows (a KV cache write), and a range keeps them together.
+    const uint32_t end = (uint32_t) ((uint64_t) config->rows * (task + 1) / tasks);
+    for (uint32_t row = (uint32_t) ((uint64_t) config->rows * task / tasks); row < end;) {
+        const uint32_t source1 = row % config->source_ne[0];
+        const uint32_t source2 = row / config->source_ne[0] % config->source_ne[1];
+        const uint32_t source3 = row / config->source_ne[0] / config->source_ne[1];
+        const uint64_t index   = source1 + (uint64_t) config->index_ne[0] *
+                                               ((source2 % config->index_ne[1]) +
+                                                (uint64_t) config->index_ne[1] * (source3 % config->index_ne[2]));
+        const uint64_t base    = (uint64_t) config->destination_ne[0] *
+                                 (source2 + (uint64_t) config->destination_ne[1] * source3);
+        // Up to the end of this source_ne[0] group the rows read consecutive indices and
+        // add the same base to them: fetch those indices with one transfer.
+        uint32_t count = config->source_ne[0] - source1;
+        count          = min_int((int) count, (int) (end - row));
+        count          = min_int((int) count, (int) kSetRowsIndexCount);
+        memory_load_bytes(index_uram, (const char *) indices + index * index_bytes, (uint64_t) count * index_bytes);
+        for (uint32_t done = 0; done < count;) {
+            const uint64_t selected = set_rows_index(index_uram, done, config->index_type);
+            if (selected >= config->destination_ne[0] || selected + base >= config->destination_rows) {
+                DAYAN_PARAMS_ERROR();
+            }
+            // Source rows are contiguous.  While the destination rows are too, the run is
+            // one flat range and moves in full tiles instead of one row at a time.
+            uint32_t run = 1;
+            while (done + run < count) {
+                const uint64_t next = set_rows_index(index_uram, done + run, config->index_type);
+                if (next != selected + run || next >= config->destination_ne[0] ||
+                    next + base >= config->destination_rows) {
+                    break;
+                }
+                ++run;
+            }
+            const float *  source_run      = source + (uint64_t) (row + done) * config->row_elements;
+            char *         destination_run = (char *) destination + (selected + base) * row_bytes;
+            const uint64_t total           = (uint64_t) run * config->row_elements;
+            for (uint64_t offset = 0; offset < total; offset += NormalizationLayout::kTileElements) {
+                const uint32_t elements = total - offset < NormalizationLayout::kTileElements ?
+                                              (uint32_t) (total - offset) :
+                                              (uint32_t) NormalizationLayout::kTileElements;
+                normalization_load(input_uram, source_run + offset, elements, context);
+                memory_convert_from_f32(out_uram, input_uram, elements, config->destination_type);
+                memory_store(destination_run + offset * destination_bytes, out_uram, elements,
+                             config->destination_type);
+            }
+            done += run;
         }
-        const float * source_row      = source + (uint64_t) row * config->row_elements;
-        char *        destination_row = (char *) destination + destination_index * row_bytes;
-        normalization_load(input_uram, source_row + offset, elements, context);
-        memory_convert_from_f32(out_uram, input_uram, elements, config->destination_type);
-        memory_store(destination_row + (uint64_t) offset * memory_type_bytes(config->destination_type), out_uram,
-                     elements, config->destination_type);
+        row += count;
     }
 }
 
