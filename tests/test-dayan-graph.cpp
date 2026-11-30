@@ -1203,6 +1203,126 @@ static int run_strided_rms_case(ggml_backend_t dayan, int64_t width = 130) {
     return close ? 0 : fail("strided RMSNorm numerical comparison failed");
 }
 
+// RMSNorm over a 4D view whose rows sit at the given distances in the backing tensor.
+// row_gap, plane_gap and batch_gap are extra floats after each row, each plane of `heads`
+// rows and each batch of `tokens` planes.  Every float outside a row holds 1e30f: a load
+// that runs across a gap squares it to infinity and the comparison fails.  The printed
+// hash is of the output bytes, to compare two builds bit for bit.
+static int run_norm_span_case(ggml_backend_t dayan, const char * name, int64_t width, int64_t heads, int64_t tokens,
+                              int64_t batches, int64_t row_gap, int64_t plane_gap, int64_t batch_gap) {
+    constexpr float epsilon    = 1.0e-6f;
+    constexpr float sentinel   = 1.0e30f;
+    constexpr int   graph_size = 8;
+    const int64_t   nb1        = width + row_gap;
+    const int64_t   nb2        = heads * nb1 + plane_gap;
+    const int64_t   nb3        = tokens * nb2 + batch_gap;
+    const int64_t   rows       = heads * tokens * batches;
+    const int64_t   backing    = (batches - 1) * nb3 + (tokens - 1) * nb2 + (heads - 1) * nb1 + width;
+
+    ggml_init_params params = {
+        /* .mem_size   = */ ggml_tensor_overhead() * graph_size + ggml_graph_overhead_custom(graph_size, false),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return fail("cannot create the RMSNorm span context");
+    }
+
+    ggml_tensor * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, backing);
+    ggml_tensor * scale = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width);
+    ggml_tensor * view  = ggml_view_4d(ctx.get(), input, width, heads, tokens, batches, nb1 * sizeof(float),
+                                       nb2 * sizeof(float), nb3 * sizeof(float), 0);
+    ggml_tensor * norm   = ggml_rms_norm(ctx.get(), view, epsilon);
+    ggml_tensor * output = ggml_mul(ctx.get(), norm, scale);
+    ggml_set_input(input);
+    ggml_set_input(scale);
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), dayan));
+    if (!buffer) {
+        return fail("cannot allocate RMSNorm span tensors");
+    }
+
+    const auto row_start = [&](int64_t row) {
+        return (size_t) ((row / (heads * tokens)) * nb3 + (row / heads % tokens) * nb2 + (row % heads) * nb1);
+    };
+    std::vector<float> input_data((size_t) backing, sentinel);
+    std::vector<float> scale_data((size_t) width);
+    for (int64_t row = 0; row < rows; ++row) {
+        for (int64_t column = 0; column < width; ++column) {
+            // Rows differ in content and in size, so a row read from the wrong place shows.
+            input_data[row_start(row) + column] =
+                (float) ((int) ((row * 131 + column * 7) % 43) - 21) / 32.0f * (1.0f + (float) (row % 5));
+        }
+    }
+    for (size_t index = 0; index < scale_data.size(); ++index) {
+        scale_data[index] = 0.75f + (float) (index % 9) / 16.0f;
+    }
+    ggml_backend_tensor_set(input, input_data.data(), 0, ggml_nbytes(input));
+    ggml_backend_tensor_set(scale, scale_data.data(), 0, ggml_nbytes(scale));
+
+    if (ggml_backend_graph_compute(dayan, graph) != GGML_STATUS_SUCCESS) {
+        return fail("DAYAN RMSNorm span graph failed");
+    }
+
+    std::vector<float> observed((size_t) (width * rows));
+    ggml_backend_tensor_get(output, observed.data(), 0, ggml_nbytes(output));
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t index = 0; index < observed.size() * sizeof(float); ++index) {
+        hash = (hash ^ ((const uint8_t *) observed.data())[index]) * 1099511628211ULL;
+    }
+    float   max_abs = 0.0f;
+    int64_t bad_row = -1;
+    for (int64_t row = 0; row < rows; ++row) {
+        const float * source     = input_data.data() + row_start(row);
+        float         square_sum = 0.0f;
+        for (int64_t column = 0; column < width; ++column) {
+            square_sum += source[column] * source[column];
+        }
+        const float inverse = 1.0f / std::sqrt(square_sum / (float) width + epsilon);
+        for (int64_t column = 0; column < width; ++column) {
+            const float expected = source[column] * inverse * scale_data[(size_t) column];
+            const float error    = std::abs(observed[(size_t) (row * width + column)] - expected);
+            if (!(error <= 0.002f + 0.002f * std::abs(expected)) && bad_row < 0) {
+                bad_row = row;
+            }
+            if (error > max_abs) {
+                max_abs = error;
+            }
+        }
+    }
+    std::printf("RMSNorm span %s width=%lld heads=%lld tokens=%lld batches=%lld gaps=%lld/%lld/%lld max_abs=%g "
+                "first_bad_row=%lld hash=%016llx\n",
+                name, (long long) width, (long long) heads, (long long) tokens, (long long) batches,
+                (long long) row_gap, (long long) plane_gap, (long long) batch_gap, max_abs, (long long) bad_row,
+                (unsigned long long) hash);
+    return bad_row < 0 ? 0 : fail("RMSNorm span numerical comparison failed");
+}
+
+// The cached RMSNorm path loads as many rows in one LSU matrix as keep one row distance.
+// width 128 fits several hundred rows in a batch, width 1024 a few dozen, so both a batch
+// that ends at a gap and one that ends inside a plane are covered.
+static int run_norm_span_cases(ggml_backend_t dayan) {
+    return run_norm_span_case(dayan, "contiguous", 128, 16, 37, 1, 0, 0, 0) != 0 ||
+           run_norm_span_case(dayan, "contiguous-wide", 1024, 8, 37, 1, 0, 0, 0) != 0 ||
+           run_norm_span_case(dayan, "contiguous-4d", 128, 5, 7, 3, 0, 0, 0) != 0 ||
+           run_norm_span_case(dayan, "one-token", 128, 16, 1, 1, 0, 0, 0) != 0 ||
+           run_norm_span_case(dayan, "every-other-row", 128, 16, 37, 1, 128, 0, 0) != 0 ||
+           run_norm_span_case(dayan, "every-other-row-wide", 1024, 8, 21, 1, 1024, 0, 0) != 0 ||
+           run_norm_span_case(dayan, "plane-gap", 128, 16, 37, 1, 0, 128, 0) != 0 ||
+           run_norm_span_case(dayan, "plane-gap-strided", 128, 5, 9, 1, 128, 64, 0) != 0 ||
+           run_norm_span_case(dayan, "batch-gap", 128, 5, 7, 3, 0, 0, 128) != 0 ||
+           run_norm_span_case(dayan, "batch-gap-wide", 1024, 8, 20, 2, 0, 0, 1024) != 0 ||
+           run_norm_span_case(dayan, "batch-gap-strided", 128, 5, 7, 3, 128, 0, 192) != 0 ||
+           run_norm_span_case(dayan, "one-plane-batch-gap", 128, 16, 1, 9, 0, 0, 128) != 0 ||
+           run_norm_span_case(dayan, "one-plane-batches", 128, 16, 1, 9, 0, 0, 0) != 0 ||
+           run_norm_span_case(dayan, "both-gaps", 128, 5, 7, 3, 0, 64, 128) != 0 ?
+               1 :
+               0;
+}
+
 static int run_rope_case(ggml_backend_t dayan, ggml_backend_t cpu, int mode, int64_t heads = 2, int64_t width = 130, int64_t tokens = 8, int n_dims = 64, int64_t batches = 1, bool use_factors = false) {
     constexpr int32_t test_positions[] = { 0, 1, 6, 7, 359, -359, 32768, -32768 };
     constexpr int     graph_size  = 8;
@@ -2584,7 +2704,10 @@ static int run_norm_cached_cases(ggml_backend_t dayan) {
             return 1;
         }
     }
-    return run_reduction_norm_case(dayan, 1024) != 0 || run_strided_rms_case(dayan, 1024) != 0 ? 1 : 0;
+    return run_reduction_norm_case(dayan, 1024) != 0 || run_strided_rms_case(dayan, 1024) != 0 ||
+                   run_norm_span_cases(dayan) != 0 ?
+               1 :
+               0;
 }
 
 static int run_sort_workers_case(ggml_backend_t dayan, ggml_backend_t cpu) {
@@ -2642,6 +2765,9 @@ int main(int argc, char ** argv) {
                run_softmax_clamp_case(dayan.get(), 2051, 33) != 0 ||
                run_rope_case(dayan.get(), cpu.get(), GGML_ROPE_TYPE_MROPE, 1025) != 0 ||
                run_norm_matmul_case(dayan.get(), GGML_TYPE_BF16, 1024, true, 257) != 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "norm-span") == 0) {
+        return run_norm_span_cases(dayan.get());
     }
     if (argc == 2 && std::strcmp(argv[1], "rope") == 0) {
         return run_rope_cases(dayan.get(), cpu.get());

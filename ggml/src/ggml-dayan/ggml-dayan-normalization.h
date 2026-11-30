@@ -193,6 +193,29 @@ static inline const void * normalization_input_row(const DayanNormConfig * confi
            (uint64_t) index2 * config->input_nb[2] + (uint64_t) index3 * config->input_nb[3];
 }
 
+// The LSU row stride register is 28 bits wide (kMemoryLsuMaxStride in ggml-dayan-memory.h,
+// which is included after this file).
+enum : uint64_t { kNormalizationLsuMaxStride = (1ULL << 28) - 1U };
+
+// Rows the input keeps at one fixed distance, input_nb[1], counted from a multiple of
+// the result.  One LSU matrix can load that many; a longer run would step over a gap.
+// A contiguous tensor, and a view that takes every n-th row of one, give all rows.
+static inline uint32_t normalization_span_rows(const DayanNormConfig * config) {
+    const uint64_t step  = config->input_nb[1];
+    const uint64_t ne1   = config->input_ne[1];
+    const uint64_t ne2   = config->input_ne[2];
+    const uint64_t plane = ne1 * ne2;
+    if (ne2 != 1 && config->input_nb[2] != ne1 * step) {
+        return config->input_ne[1];
+    }
+    // Here every row of a plane is step after the one before, so the first row of the
+    // next plane must be at plane * step.  With ne2 == 1 input_nb[2] is never used.
+    if (config->input_ne[3] != 1 && config->input_nb[3] != plane * step) {
+        return (uint32_t) plane;
+    }
+    return config->rows;
+}
+
 static inline void normalization_start_loop(long prologue, long loop_end, long instructions) {
     __asm__ volatile("" ::: "memory");
     __tx_vec_tcsr_write<ggml_dayan_vec_detail::kVecSync>(0);
@@ -484,9 +507,11 @@ static bool run_normalization_cached(const DayanNormConfig * config, const void 
     const uint64_t bytes_per_row = 2 * row_bytes + packed_bytes + 2 * Constants::kVecBytes;
     const uint32_t alignment = InputType == kDayanDataTypeF32 ? Constants::kVecLanes : 2 * Constants::kVecLanes;
     const uint64_t capacity = native_uram_size(context) < DAYAN_NORM_TASK_URAM_BYTES ? native_uram_size(context) : DAYAN_NORM_TASK_URAM_BYTES;
-    if (config->width % alignment != 0 || scale_bytes + bytes_per_row > capacity) {
+    if (config->width % alignment != 0 || scale_bytes + bytes_per_row > capacity ||
+        config->input_nb[1] > kNormalizationLsuMaxStride) {
         return false;
     }
+    const uint32_t span_rows = normalization_span_rows(config);
     const uint32_t batch_rows = (uint32_t) ((capacity - scale_bytes) / bytes_per_row);
     const uint64_t values = native_uram(context);
     const uint64_t work = values + batch_rows * row_bytes;
@@ -510,7 +535,7 @@ static bool run_normalization_cached(const DayanNormConfig * config, const void 
     const uint32_t end = (uint32_t) ((uint64_t) config->rows * (task + 1) / tasks);
     for (uint32_t row = (uint32_t) ((uint64_t) config->rows * task / tasks); row < end;) {
         uint32_t rows = min_int((int) (end - row), (int) batch_rows);
-        rows = min_int((int) rows, (int) (config->input_ne[1] - row % config->input_ne[1]));
+        rows = min_int((int) rows, (int) (span_rows - row % span_rows));
         normalization_cached_load<InputType, Convert>(config, left, row, rows, values, packed);
         if (has_residual) {
             normalization_cached_load<InputType, Convert>(config, right, row, rows, work, packed);
