@@ -1914,6 +1914,88 @@ static int run_copy_fast_path_case(ggml_backend_t dayan) {
     return 0;
 }
 
+// F32 to F16/BF16 copy with both tensors in one buffer.  below puts the destination
+// directly below the source, as the graph allocator does in every other layer of a
+// Qwen2 graph: it is then half the source's size away from it, and still does not
+// overlap.  stride > 1 reads every stride-th row of the source.  Compared byte for byte.
+static int run_copy_cast_case(ggml_backend_t dayan, enum ggml_type type, bool below, int64_t stride) {
+    constexpr int64_t width      = 128;
+    constexpr int64_t rows       = 96;
+    constexpr int64_t slices     = 4;
+    constexpr int     graph_size = 8;
+
+    ggml_init_params params = {
+        /* .mem_size   = */ ggml_tensor_overhead() * graph_size + ggml_graph_overhead_custom(graph_size, false),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return fail("cannot create the copy cast context");
+    }
+    // Tensors get their place in the buffer in the order they are created.
+    ggml_tensor * destination = below ? ggml_new_tensor_3d(ctx.get(), type, width, rows, slices) : nullptr;
+    ggml_tensor * storage     = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width * rows * slices * stride);
+    if (!below) {
+        destination = ggml_new_tensor_3d(ctx.get(), type, width, rows, slices);
+    }
+    ggml_tensor * source = ggml_view_3d(ctx.get(), storage, width, rows, slices, width * stride * sizeof(float),
+                                        width * stride * rows * sizeof(float), 0);
+    ggml_tensor * copy   = ggml_cpy(ctx.get(), source, destination);
+    ggml_set_input(storage);
+    ggml_set_input(destination);
+    ggml_set_name(copy, "copy_cast");
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_build_forward_expand(graph, copy);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), dayan));
+    if (!buffer) {
+        return fail("cannot allocate copy cast tensors");
+    }
+    const long long distance = (long long) ((const char *) storage->data - (const char *) destination->data);
+
+    std::vector<float> data((size_t) ggml_nelements(storage));
+    for (size_t index = 0; index < data.size(); ++index) {
+        data[index] = (float) ((int) (index * 29 % 2039) - 1019) / 128.0f;
+    }
+    ggml_backend_tensor_set(storage, data.data(), 0, ggml_nbytes(storage));
+    if (ggml_backend_graph_compute(dayan, graph) != GGML_STATUS_SUCCESS) {
+        return fail("DAYAN copy cast graph failed");
+    }
+
+    std::vector<uint16_t> observed((size_t) (width * rows * slices));
+    ggml_backend_tensor_get(copy, observed.data(), 0, ggml_nbytes(copy));
+    uint64_t hash      = 1469598103934665603ULL;
+    int64_t  first_bad = -1;
+    for (int64_t row = 0; row < rows * slices; ++row) {
+        for (int64_t column = 0; column < width; ++column) {
+            const size_t   index    = (size_t) (row * width + column);
+            const uint16_t expected = encode_lowp(type, data[(size_t) (row * width * stride + column)]);
+            hash                    = (hash ^ (observed[index] & 0xffU)) * 1099511628211ULL;
+            hash                    = (hash ^ (observed[index] >> 8)) * 1099511628211ULL;
+            if (observed[index] != expected && first_bad < 0) {
+                first_bad = (int64_t) index;
+            }
+        }
+    }
+    std::printf("copy cast type=%s destination=%s stride=%lld source-destination=%lld first_bad=%lld hash=%016llx\n",
+                ggml_type_name(type), below ? "below" : "above", (long long) stride, distance, (long long) first_bad,
+                (unsigned long long) hash);
+    return first_bad < 0 ? 0 : fail("copy cast comparison failed");
+}
+
+static int run_copy_cast_cases(ggml_backend_t dayan) {
+    for (ggml_type type : { GGML_TYPE_BF16, GGML_TYPE_F16 }) {
+        for (int64_t stride : { 1, 2 }) {
+            if (run_copy_cast_case(dayan, type, true, stride) != 0 ||
+                run_copy_cast_case(dayan, type, false, stride) != 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int run_get_rows_fast_path_case(ggml_backend_t dayan) {
     constexpr int64_t width       = 262144;
     constexpr int64_t source_rows = 3;
@@ -2882,6 +2964,9 @@ int main(int argc, char ** argv) {
                run_softmax_clamp_case(dayan.get(), 2051, 33) != 0 ||
                run_rope_case(dayan.get(), cpu.get(), GGML_ROPE_TYPE_MROPE, 1025) != 0 ||
                run_norm_matmul_case(dayan.get(), GGML_TYPE_BF16, 1024, true, 257) != 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "copy-cast") == 0) {
+        return run_copy_cast_cases(dayan.get());
     }
     if (argc == 2 && std::strcmp(argv[1], "set-rows") == 0) {
         return run_set_rows_run_cases(dayan.get());

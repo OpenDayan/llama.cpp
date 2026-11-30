@@ -1010,15 +1010,18 @@ static inline void run_copy(const DayanCopyConfig * config, const void * source,
     const uint32_t destination_bytes   = memory_type_bytes(config->destination_type);
     const uint32_t task                = dayan_native_task_id(context);
     const uint32_t tasks               = dayan_native_task_count(context);
-    const uint64_t total_bytes         = config->elements * source_bytes;
     const uint64_t source_address      = (uint64_t) (uintptr_t) source;
     const uint64_t destination_address = (uint64_t) (uintptr_t) destination;
     uint64_t source_span = source_bytes;
     for (uint32_t dimension = 0; dimension < 4; ++dimension) {
         source_span += (uint64_t) (config->source_ne[dimension] - 1U) * config->source_nb[dimension];
     }
+    // The destination is contiguous and holds elements * destination_bytes.  A cast from
+    // F32 writes half of what it reads, so a destination that ends where the source begins
+    // is only that far below it.
+    const uint64_t destination_span = config->elements * destination_bytes;
     const bool disjoint = source_address < destination_address ? destination_address - source_address >= source_span :
-                                                                   source_address - destination_address >= total_bytes;
+                                                                   source_address - destination_address >= destination_span;
     if (config->source_type == config->destination_type && disjoint) {
         if (task != 0U) {
             return;

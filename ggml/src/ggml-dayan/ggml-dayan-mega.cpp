@@ -601,7 +601,8 @@ void ggml_backend_dayan_trace_copy(const char * site, const ggml_tensor * source
     if (shared) {
         const uint64_t from = (uint64_t) (uintptr_t) source->data;
         const uint64_t to   = (uint64_t) (uintptr_t) output->data;
-        disjoint            = from < to ? to - from >= source_span : from - to >= config.elements * source_bytes;
+        const uint64_t destination_bytes = config.destination_type == kDayanDataTypeF32 ? 4 : 2;
+        disjoint = from < to ? to - from >= source_span : from - to >= config.elements * destination_bytes;
     }
     const bool     same_type = config.source_type == config.destination_type;
     const bool     to_f32    = config.destination_type == kDayanDataTypeF32;
