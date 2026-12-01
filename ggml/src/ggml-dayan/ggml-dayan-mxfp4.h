@@ -225,118 +225,195 @@ struct State {
     uint64_t input[3], scales[3], output, output_scales;
     uint64_t physical, local, packed, packed_scales, peer_uram[4];
     uint64_t a[2], as[2], b[2], bs[2], c[DayanMxfp4Tile::max_c_buffers];
-    int kt, nt, grid_rows, grid_cols;
-    uint64_t tiles, task, tasks, load_phases[2];
+    uint64_t input_swizzle, c_swizzle;
+    int kt, nt, grid_rows, grid_cols, grid_rows_shift, grid_cols_shift, lane_row, lane_col;
+    uint64_t task, tasks, load_phases[2];
+    const uint32_t * grouped_offsets;
+    uint32_t grouped_experts, grouped_min_m, grouped_max_m;
     bool share;
 };
 
 struct Tile { uint64_t row, col; int rows, cols, users; };
 
+static constexpr int log2_pow2(int v) {
+    int shift = 0;
+    while (v > 1) { v >>= 1; ++shift; }
+    return shift;
+}
+
 template <int M, int N>
-static Tile tile_at(const State & s, uint64_t out, int slice, int lane) {
+static inline Tile tile_at(const State & s, uint64_t m, uint64_t row_tile, uint64_t col_tile,
+                           int slice, int lane_row, int lane_col) {
     constexpr int slice_n = N / 2;
-    if (M == 32 && s.cfg->m == 1 && s.tasks == 1) {
-        const uint64_t col = out * N;
-        const int cols = extent((int64_t) s.cfg->n - col, N);
-        return {0, col + slice * slice_n, 1, extent(cols - slice * slice_n, slice_n),
-                (cols + slice_n - 1) / slice_n};
+    if constexpr (M == 32) {
+        if (m == 1 && s.tasks == 1) {
+            const uint64_t col = col_tile * N;
+            const int cols = extent((int64_t) s.cfg->n - (int64_t) col, N);
+            return {0, col + (uint64_t) slice * slice_n, 1, extent(cols - slice * slice_n, slice_n),
+                    cols > slice_n ? 2 : (cols > 0 ? 1 : 0)};
+        }
     }
-    const uint64_t row_base = out / s.nt * s.grid_rows * M;
-    const uint64_t col_base = out % s.nt * s.grid_cols * N;
-    const int group_rows = extent((int64_t) s.cfg->m - row_base, s.grid_rows * M);
-    const int group_cols = extent((int64_t) s.cfg->n - col_base, s.grid_cols * N);
-    const int row_step = ((group_rows + s.grid_rows - 1) / s.grid_rows + 31) & ~31;
+    const uint64_t row_base = row_tile * ((uint64_t) M << s.grid_rows_shift);
+    const uint64_t col_base = col_tile * (uint64_t) s.grid_cols * N;
+    const int group_rows = extent((int64_t) m - (int64_t) row_base, M << s.grid_rows_shift);
+    const int group_cols = extent((int64_t) s.cfg->n - (int64_t) col_base, s.grid_cols * N);
+    const int row_step = (((group_rows + s.grid_rows - 1) >> s.grid_rows_shift) + 31) & ~31;
     const int alignment = s.cfg->output_type == kDayanDataTypeMXFP4 ? 128 : 16;
-    const int col_step = ((group_cols + s.grid_cols - 1) / s.grid_cols + alignment - 1) & ~(alignment - 1);
-    const uint64_t row = row_base + lane / s.grid_cols * row_step;
-    const uint64_t col = col_base + lane % s.grid_cols * col_step;
-    const int cols = extent((int64_t) s.cfg->n - col, col_step);
-    return {row, col + slice * slice_n, extent((int64_t) s.cfg->m - row, row_step),
-            extent(cols - slice * slice_n, slice_n), (cols + slice_n - 1) / slice_n};
+    const int col_div = s.grid_cols_shift >= 0
+        ? ((group_cols + s.grid_cols - 1) >> s.grid_cols_shift)
+        : (group_cols + s.grid_cols - 1) / s.grid_cols;
+    const int col_step = (col_div + alignment - 1) & ~(alignment - 1);
+    const uint64_t row = row_base + (uint64_t) lane_row * row_step;
+    const uint64_t col = col_base + (uint64_t) lane_col * col_step;
+    const int cols = extent((int64_t) s.cfg->n - (int64_t) col, col_step);
+    return {row, col + (uint64_t) slice * slice_n, extent((int64_t) m - (int64_t) row, row_step),
+            extent(cols - slice * slice_n, slice_n), cols > slice_n ? 2 : (cols > 0 ? 1 : 0)};
 }
 
 template <int M, int N, bool B>
 static void load(void * arg) {
     constexpr int slice_n = N / 2;
+    constexpr int slices = B ? 2 : 1;
+    constexpr int capacity = B ? slice_n : M;
+    constexpr int m_shift = log2_pow2(M);
     State & s = *(State *) arg;
     const auto & shape = s.shape;
     const bool share = s.share && (!B || s.grid_rows == 2);
     const bool broadcast = !B && s.grid_rows == 1;
-    const int peer = broadcast ? 0 : s.task ^ (B ? 2 : 1);
-    const int pair = broadcast ? 0 : B ? s.task & 1 : s.task >> 1;
+    const int peer = broadcast ? 0 : (int) s.task ^ (B ? 2 : 1);
+    const int pair = broadcast ? 0 : B ? (int) (s.task & 1) : (int) (s.task >> 1);
+    const int peer_row = s.grid_cols_shift >= 0 ? (peer >> s.grid_cols_shift) : (peer / s.grid_cols);
+    const int peer_col = s.grid_cols_shift >= 0 ? (peer & (s.grid_cols - 1)) : (peer % s.grid_cols);
+    const int row_group_shift = m_shift + s.grid_rows_shift;
+    const uint64_t row_group = (uint64_t) M << s.grid_rows_shift;
+    const uint64_t source_stride = B ? s.cfg->b_stride : s.cfg->a_stride;
+    const uint64_t scale_stride = B ? s.cfg->b_scale_stride : s.cfg->a_scale_stride;
+    const uint64_t local_stride = B ? (uint64_t) capacity * 4 : shape.a_scale_stride();
+    const uint64_t k_planes = (uint64_t) (shape.k / 128);
+    const uint32_t expert_count = s.grouped_offsets ? s.grouped_experts : 1U;
     uint64_t phases = 0;
+    uint64_t a_step_base = 0;
     long checksum = 0;
-    for (uint64_t out = 0; out < s.tiles; ++out) {
-        for (int step = 0; step < s.kt; ++step) {
-            for (int slice = 0; slice < (B ? 2 : 1); ++slice) {
-                const Tile tile = tile_at<M, N>(s, out, slice, s.task);
-                const Tile other = tile_at<M, N>(s, out, slice, share ? peer : s.task);
-                const bool active = tile.rows && tile.cols;
-                if (!active && !(share && other.rows && other.cols)) { continue; }
-                const int slot = B ? slice : (out * s.kt + step) & 1;
-                const int rows = B ? tile.cols : tile.rows;
-                const int capacity = B ? slice_n : M;
-                const uint64_t first = B ? tile.col : tile.row;
-                const auto resource = DAYAN_LOCAL_RESOURCE((B ? 2 : 0) + slot);
-                const auto local = active ? DAYAN_RESOURCE_MASK(resource) : 0;
-                const auto ready = DAYAN_SHARED_RESOURCE(shared_resource_begin + (B ? 0 : 4) + pair * 2 + slot);
-                const auto ready_mask = DAYAN_RESOURCE_MASK(ready);
-                int role = DAYAN_RESOURCE_ROLE_PRODUCER;
-                if (share && broadcast) {
-                    matmul_check(dayan_resource_wait(local | (s.task == 0 ? ready_mask : 0), s.task == 0 ? 0 : ready_mask, phases, 0));
-                    role = s.task == 0 ? DAYAN_RESOURCE_ROLE_PRODUCER : DAYAN_RESOURCE_ROLE_CONSUMER;
-                } else if (share) {
-                    role = dayan_resource_wait(active ? local | ready_mask : 0, ready_mask, phases, 0);
-                    matmul_check(role);
-                } else {
-                    matmul_check(dayan_resource_wait_free(resource));
-                }
-                const int users = (B ? 1 : tile.users) * shape.products;
-                if (!active) {
-                    matmul_check(dayan_resource_consume_lsu(ready_mask));
-                } else if (role == DAYAN_RESOURCE_ROLE_PRODUCER) {
-                    for (int product = 0; product < (B ? shape.products : 1); ++product) {
-                        const int operand = B ? 1 + product : 0;
-                        const uint64_t destination = (B ? s.b[slot] : s.a[slot]) + product * capacity * shape.input_stride;
-                        const uint64_t source_stride = B ? s.cfg->b_stride : s.cfg->a_stride;
-                        const int inner = extent(s.cfg->k - step * shape.k, shape.k);
-                        const int bytes = shape.scales ? inner / 2 : inner * 2;
-                        set_lsu_matrix<0>(checksum, rows, shape.input_stride, source_stride, shape.input_stride);
-                        __tx_lsu_tcsr_write<LSU_URAMWRITESWIZZLEMBS>(row_swizzle(shape.input_stride));
-                        load_matrix<0>(bytes, rows, shape.input_stride, rows, destination,
-                                       s.input[operand] + first * source_stride + step * shape.input_stride);
-                        if (shape.scales) {
-                            const uint64_t scale_stride = B ? s.cfg->b_scale_stride : s.cfg->a_scale_stride;
-                            // LSU zero-fills a 64B tail; keep it out of the next scale plane.
-                            const uint64_t local_stride = B ? capacity * 4 : shape.a_scale_stride();
-                            const uint64_t target = (B ? s.bs[slot] : s.as[slot]) + product * (shape.k / 128) * local_stride;
-                            const int padded = (rows + 7) & ~7;
-                            set_lsu_matrix<0>(checksum, (inner + 127) / 128, ((padded * 4 + 63) & ~63), scale_stride, local_stride);
-                            load_matrix<0>(padded * 4, (inner + 127) / 128, ((padded * 4 + 63) & ~63), (inner + 127) / 128,
-                                           target, s.scales[operand] + (uint64_t) step * (shape.k / 128) * scale_stride + first * 4);
-                        }
-                    }
-                    matmul_check(dayan_resource_produce_lsu(resource, users, 0));
-                    if (share) { matmul_check(dayan_resource_produce_lsu(ready, broadcast ? 3 : 1, 0)); }
-                } else {
-                    for (int product = 0; product < (B ? shape.products : 1); ++product) {
-                        const uint64_t destination = (B ? s.b[slot] : s.a[slot]) + product * capacity * shape.input_stride;
-                        const uint64_t bytes = capacity * shape.input_stride;
-                        // Copy the full allocation: the 320B swizzle can move tail data between rows.
-                        set_lsu_matrix<0>(checksum, 1, bytes, bytes, bytes);
-                        load_matrix<0>(bytes, 1, bytes, 1, destination, s.peer_uram[peer] + destination - s.local);
-                        if (shape.scales) {
-                            const uint64_t stride = B ? capacity * 4 : shape.a_scale_stride();
-                            const uint64_t scale_bytes = (shape.k / 128) * stride;
-                            const uint64_t target = (B ? s.bs[slot] : s.as[slot]) + product * scale_bytes;
-                            set_lsu_matrix<0>(checksum, 1, scale_bytes, scale_bytes, scale_bytes);
-                            load_matrix<0>(scale_bytes, 1, scale_bytes, 1, target, s.peer_uram[peer] + target - s.local);
-                        }
-                    }
-                    matmul_check(dayan_resource_produce_lsu(resource, users, ready_mask));
-                }
-                if (share) { phases ^= ready_mask; }
+    for (uint32_t expert = 0; expert < expert_count; ++expert) {
+        uint64_t m;
+        uint64_t in_ptr[2] = {};
+        uint64_t sc_ptr[2] = {};
+        if (s.grouped_offsets) {
+            const uint32_t begin = s.grouped_offsets[expert];
+            const uint32_t count = s.grouped_offsets[expert + 1] - begin;
+            if (count < s.grouped_min_m || count > s.grouped_max_m) { continue; }
+            m = count;
+            if constexpr (!B) {
+                in_ptr[0] = s.input[0] + (uint64_t) begin * s.cfg->a_stride;
+                sc_ptr[0] = s.scales[0] + (uint64_t) begin * 4;
+            } else {
+                const uint64_t weight_offset = (uint64_t) expert * s.cfg->n * s.cfg->b_stride;
+                const uint64_t scale_offset = (uint64_t) expert * s.cfg->n * 4;
+                in_ptr[0] = s.input[1] + weight_offset;
+                sc_ptr[0] = s.scales[1] + scale_offset;
+                in_ptr[1] = s.input[2] + weight_offset;
+                sc_ptr[1] = s.scales[2] + scale_offset;
             }
+        } else {
+            m = s.cfg->m;
+            if constexpr (!B) {
+                in_ptr[0] = s.input[0];
+                sc_ptr[0] = s.scales[0];
+            } else {
+                in_ptr[0] = s.input[1];
+                sc_ptr[0] = s.scales[1];
+                in_ptr[1] = s.input[2];
+                sc_ptr[1] = s.scales[2];
+            }
+        }
+        const uint64_t mt = (m + row_group - 1) >> row_group_shift;
+        uint64_t out_step = a_step_base;
+        for (uint64_t row_tile = 0; row_tile < mt; ++row_tile) {
+            for (uint64_t col_tile = 0; col_tile < (uint64_t) s.nt; ++col_tile, out_step += (uint64_t) s.kt) {
+                Tile tile_arr[slices];
+                bool active_arr[slices];
+                bool run_arr[slices];
+                bool any_run = false;
+                for (int slice = 0; slice < slices; ++slice) {
+                    tile_arr[slice] = tile_at<M, N>(s, m, row_tile, col_tile, slice, s.lane_row, s.lane_col);
+                    active_arr[slice] = tile_arr[slice].rows && tile_arr[slice].cols;
+                    bool other_active = false;
+                    if (share) {
+                        const Tile other = tile_at<M, N>(s, m, row_tile, col_tile, slice, peer_row, peer_col);
+                        other_active = other.rows && other.cols;
+                    }
+                    run_arr[slice] = active_arr[slice] || other_active;
+                    any_run |= run_arr[slice];
+                }
+                if (!any_run) { continue; }
+                for (int step = 0; step < s.kt; ++step) {
+                    const int inner = extent((int64_t) s.cfg->k - (int64_t) step * shape.k, shape.k);
+                    const int bytes = shape.scales ? inner / 2 : inner * 2;
+                    for (int slice = 0; slice < slices; ++slice) {
+                        if (!run_arr[slice]) { continue; }
+                        const Tile & tile = tile_arr[slice];
+                        const bool active = active_arr[slice];
+                        const int slot = B ? slice : (int) ((out_step + (uint64_t) step) & 1);
+                        const int rows = B ? tile.cols : tile.rows;
+                        const uint64_t first = B ? tile.col : tile.row;
+                        const auto resource = DAYAN_LOCAL_RESOURCE((B ? 2 : 0) + slot);
+                        const auto local = active ? DAYAN_RESOURCE_MASK(resource) : 0;
+                        const auto ready = DAYAN_SHARED_RESOURCE(shared_resource_begin + (B ? 0 : 4) + pair * 2 + slot);
+                        const auto ready_mask = DAYAN_RESOURCE_MASK(ready);
+                        int role = DAYAN_RESOURCE_ROLE_PRODUCER;
+                        if (share && broadcast) {
+                            matmul_check(dayan_resource_wait(local | (s.task == 0 ? ready_mask : 0), s.task == 0 ? 0 : ready_mask, phases, 0));
+                            role = s.task == 0 ? DAYAN_RESOURCE_ROLE_PRODUCER : DAYAN_RESOURCE_ROLE_CONSUMER;
+                        } else if (share) {
+                            role = dayan_resource_wait(active ? local | ready_mask : 0, ready_mask, phases, 0);
+                            matmul_check(role);
+                        } else {
+                            matmul_check(dayan_resource_wait_free(resource));
+                        }
+                        const int users = (B ? 1 : tile.users) * shape.products;
+                        if (!active) {
+                            matmul_check(dayan_resource_consume_lsu(ready_mask));
+                        } else if (role == DAYAN_RESOURCE_ROLE_PRODUCER) {
+                            for (int product = 0; product < (B ? shape.products : 1); ++product) {
+                                const uint64_t destination = (B ? s.b[slot] : s.a[slot]) + (uint64_t) product * capacity * shape.input_stride;
+                                set_lsu_matrix<0>(checksum, rows, shape.input_stride, source_stride, shape.input_stride);
+                                __tx_lsu_tcsr_write<LSU_URAMWRITESWIZZLEMBS>(s.input_swizzle);
+                                load_matrix<0>(bytes, rows, shape.input_stride, rows, destination,
+                                               in_ptr[product] + first * source_stride + (uint64_t) step * shape.input_stride);
+                                if (shape.scales) {
+                                    // LSU zero-fills a 64B tail; keep it out of the next scale plane.
+                                    const uint64_t target = (B ? s.bs[slot] : s.as[slot]) + (uint64_t) product * k_planes * local_stride;
+                                    const int padded = (rows + 7) & ~7;
+                                    set_lsu_matrix<0>(checksum, (inner + 127) / 128, ((padded * 4 + 63) & ~63), scale_stride, local_stride);
+                                    load_matrix<0>(padded * 4, (inner + 127) / 128, ((padded * 4 + 63) & ~63), (inner + 127) / 128,
+                                                   target, sc_ptr[product] + (uint64_t) step * k_planes * scale_stride + first * 4);
+                                }
+                            }
+                            matmul_check(dayan_resource_produce_lsu(resource, users, 0));
+                            if (share) { matmul_check(dayan_resource_produce_lsu(ready, broadcast ? 3 : 1, 0)); }
+                        } else {
+                            for (int product = 0; product < (B ? shape.products : 1); ++product) {
+                                const uint64_t destination = (B ? s.b[slot] : s.a[slot]) + (uint64_t) product * capacity * shape.input_stride;
+                                const uint64_t full_bytes = (uint64_t) capacity * shape.input_stride;
+                                // Copy the full allocation: the 320B swizzle can move tail data between rows.
+                                set_lsu_matrix<0>(checksum, 1, full_bytes, full_bytes, full_bytes);
+                                load_matrix<0>(full_bytes, 1, full_bytes, 1, destination, s.peer_uram[peer] + destination - s.local);
+                                if (shape.scales) {
+                                    const uint64_t scale_bytes = k_planes * local_stride;
+                                    const uint64_t target = (B ? s.bs[slot] : s.as[slot]) + (uint64_t) product * scale_bytes;
+                                    set_lsu_matrix<0>(checksum, 1, scale_bytes, scale_bytes, scale_bytes);
+                                    load_matrix<0>(scale_bytes, 1, scale_bytes, 1, target, s.peer_uram[peer] + target - s.local);
+                                }
+                            }
+                            matmul_check(dayan_resource_produce_lsu(resource, users, ready_mask));
+                        }
+                        if (share) { phases ^= ready_mask; }
+                    }
+                }
+            }
+        }
+        if constexpr (!B) {
+            a_step_base += mt * (uint64_t) s.nt * (uint64_t) s.kt;
         }
     }
     dayan_wait_lsu();
@@ -344,39 +421,24 @@ static void load(void * arg) {
 }
 
 template <int M, int N>
-static void calculate(State & s) {
-    constexpr int slice_n = N / 2, c_stride = N * 2;
+static inline void calculate_k_steps(const State & s, const Tile (&tiles)[2], const int (&c_slots)[2],
+                                     int users, uint64_t out_step, uint64_t & phases) {
     const auto & shape = s.shape;
-    uint64_t & phases = s.phases->mat;
-    __tx_mat_tcsr_write<MAT_ASTRIDE>(shape.input_stride);
-    __tx_mat_tcsr_write<MAT_BSTRIDE>(shape.input_stride);
-    __tx_mat_tcsr_write<MAT_CSTRIDE>(c_stride);
-    __tx_mat_tcsr_write<MAT_ASWIZZLEMBS>(row_swizzle(shape.input_stride));
-    __tx_mat_tcsr_write<MAT_BSWIZZLEMBS>(row_swizzle(shape.input_stride));
-    __tx_mat_tcsr_write<MAT_CSWIZZLEMBS>(row_swizzle(c_stride));
-    __tx_mat_tcsr_write<MAT_PERSISTENTMODE>(0);
-    __tx_mat_tcsr_write<MAT_ASCALESTRIDE>(shape.a_scale_stride());
-    __tx_mat_tcsr_write<MAT_BSCALESTRIDE>(slice_n * 4);
-    const long datatype = s.cfg->weight_type == kDayanDataTypeMXFP4 ? MAT_DATATYPE_PAIR(0x38, 0x38) :
-        s.cfg->weight_type == kDayanDataTypeBF16 ? BaseNPUInstBuilder::DT_BF16 : BaseNPUInstBuilder::DT_FP16;
-    __tx_mat_tcsr_write<MAT_DATATYPE>(datatype);
-    uint64_t completed = 0;
-    for (uint64_t out = 0; out < s.tiles; ++out) {
-        const Tile first = tile_at<M, N>(s, out, 0, s.task);
-        if (!first.rows || !first.cols) { continue; }
-        for (int step = 0; step < s.kt; ++step) {
-            const int slot = (out * s.kt + step) & 1;
-            for (int slice = 0; slice < 2; ++slice) {
-                const Tile tile = tile_at<M, N>(s, out, slice, s.task);
-                if (!tile.rows || !tile.cols) { continue; }
-                const int c_slot = (completed + slice) % s.shape.c_buffers;
-                const auto result = DAYAN_LOCAL_RESOURCE(4 + c_slot);
-                const auto a = DAYAN_RESOURCE_MASK(DAYAN_LOCAL_RESOURCE(slot));
-                const auto b = DAYAN_RESOURCE_MASK(DAYAN_LOCAL_RESOURCE(2 + slice));
-                matmul_check(dayan_resource_wait(step == 0 ? DAYAN_RESOURCE_MASK(result) : 0, a | b, phases, 0));
-                __tx_mat_tcsr_write<MAT_M>(tile.rows - 1);
-                __tx_mat_tcsr_write<MAT_N>(tile.cols - 1);
-                __tx_mat_tcsr_write<MAT_K>(extent(s.cfg->k - step * shape.k, shape.k) - 1);
+    constexpr int slice_n = N / 2;
+    const uint64_t c_stride = (uint64_t) slice_n * 4;
+    for (int step = 0; step < s.kt; ++step) {
+        const int slot = (int) ((out_step + (uint64_t) step) & 1);
+        const int k_extent = extent((int64_t) s.cfg->k - (int64_t) step * shape.k, shape.k);
+        for (int slice = 0; slice < users; ++slice) {
+            const Tile & tile = tiles[slice];
+            const int c_slot = c_slots[slice];
+            const auto result = DAYAN_LOCAL_RESOURCE(4 + c_slot);
+            const auto a = DAYAN_RESOURCE_MASK(DAYAN_LOCAL_RESOURCE(slot));
+            const auto b = DAYAN_RESOURCE_MASK(DAYAN_LOCAL_RESOURCE(2 + slice));
+            matmul_check(dayan_resource_wait(step == 0 ? DAYAN_RESOURCE_MASK(result) : 0, a | b, phases, 0));
+            __tx_mat_tcsr_write<MAT_M>(tile.rows - 1);
+            __tx_mat_tcsr_write<MAT_N>(tile.cols - 1);
+            __tx_mat_tcsr_write<MAT_K>(k_extent - 1);
                 for (int product = 0; product < shape.products; ++product) {
                     const uint64_t weight = s.b[slice] + product * slice_n * shape.input_stride;
                     const uint64_t c = s.c[c_slot] + product * M * c_stride;
@@ -389,82 +451,166 @@ static void calculate(State & s) {
                         matmul_check(dayan_resource_consume_mat(a | b));
                     }
                 }
-                phases ^= b;
-                if (slice + 1 == tile.users) { phases ^= a; }
+            phases ^= b;
+            if (slice + 1 == tile.users) { phases ^= a; }
+        }
+    }
+}
+
+template <int M, int N>
+static void calculate(State & s) {
+    constexpr int slice_n = N / 2, c_stride = N * 2;
+    constexpr int m_shift = log2_pow2(M);
+    const auto & shape = s.shape;
+    const int row_group_shift = m_shift + s.grid_rows_shift;
+    const uint64_t row_group = (uint64_t) M << s.grid_rows_shift;
+    const uint32_t expert_count = s.grouped_offsets ? s.grouped_experts : 1U;
+    const int c_buffers = shape.c_buffers;
+    uint64_t & phases = s.phases->mat;
+    __tx_mat_tcsr_write<MAT_ASTRIDE>(shape.input_stride);
+    __tx_mat_tcsr_write<MAT_BSTRIDE>(shape.input_stride);
+    __tx_mat_tcsr_write<MAT_CSTRIDE>(c_stride);
+    __tx_mat_tcsr_write<MAT_ASWIZZLEMBS>(s.input_swizzle);
+    __tx_mat_tcsr_write<MAT_BSWIZZLEMBS>(s.input_swizzle);
+    __tx_mat_tcsr_write<MAT_CSWIZZLEMBS>(s.c_swizzle);
+    __tx_mat_tcsr_write<MAT_PERSISTENTMODE>(0);
+    __tx_mat_tcsr_write<MAT_ASCALESTRIDE>(shape.a_scale_stride());
+    __tx_mat_tcsr_write<MAT_BSCALESTRIDE>(slice_n * 4);
+    const long datatype = s.cfg->weight_type == kDayanDataTypeMXFP4 ? MAT_DATATYPE_PAIR(0x38, 0x38) :
+        s.cfg->weight_type == kDayanDataTypeBF16 ? BaseNPUInstBuilder::DT_BF16 : BaseNPUInstBuilder::DT_FP16;
+    __tx_mat_tcsr_write<MAT_DATATYPE>(datatype);
+    uint64_t a_step_base = 0;
+    uint64_t completed = 0;
+    int c_slot_base = 0;
+    for (uint32_t expert = 0; expert < expert_count; ++expert) {
+        uint64_t m;
+        if (s.grouped_offsets) {
+            const uint32_t begin = s.grouped_offsets[expert];
+            const uint32_t count = s.grouped_offsets[expert + 1] - begin;
+            if (count < s.grouped_min_m || count > s.grouped_max_m) { continue; }
+            m = count;
+        } else {
+            m = s.cfg->m;
+        }
+        const uint64_t mt = (m + row_group - 1) >> row_group_shift;
+        uint64_t out_step = a_step_base;
+        for (uint64_t row_tile = 0; row_tile < mt; ++row_tile) {
+            for (uint64_t col_tile = 0; col_tile < (uint64_t) s.nt; ++col_tile, out_step += (uint64_t) s.kt) {
+                const Tile first = tile_at<M, N>(s, m, row_tile, col_tile, 0, s.lane_row, s.lane_col);
+                if (!first.rows || !first.cols) { continue; }
+                const Tile tiles[2] = {
+                    first,
+                    first.users > 1 ? tile_at<M, N>(s, m, row_tile, col_tile, 1, s.lane_row, s.lane_col) : Tile{0, 0, 0, 0, 0}
+                };
+                const int c_slots[2] = {
+                    c_slot_base,
+                    c_slot_base + 1 < c_buffers ? c_slot_base + 1 : 0
+                };
+                calculate_k_steps<M, N>(s, tiles, c_slots, first.users, out_step, phases);
+                completed += first.users;
+                c_slot_base += first.users;
+                while (c_slot_base >= c_buffers) { c_slot_base -= c_buffers; }
             }
         }
-        completed += first.users;
+        a_step_base += mt * (uint64_t) s.nt * (uint64_t) s.kt;
     }
+    (void) completed;
     dayan_wait_mat();
 }
 
 template <int M, int N>
 static void post(void * arg) {
     constexpr int slice_n = N / 2, c_stride = N * 2;
+    constexpr int m_shift = log2_pow2(M);
     State & s = *(State *) arg;
     using namespace ggml_dayan_vec_detail;
+    const int row_group_shift = m_shift + s.grid_rows_shift;
+    const uint64_t row_group = (uint64_t) M << s.grid_rows_shift;
+    const uint32_t expert_count = s.grouped_offsets ? s.grouped_experts : 1U;
+    const int c_buffers = s.shape.c_buffers;
     uint64_t & phases = s.phases->post;
     long checksum = 0;
     uint64_t completed = 0;
-    for (uint64_t out = 0; out < s.tiles; ++out) {
-        const Tile first = tile_at<M, N>(s, out, 0, s.task);
-        if (!first.rows || !first.cols) { continue; }
-        for (int slice = 0; slice < 2; ++slice) {
-            const Tile tile = tile_at<M, N>(s, out, slice, s.task);
-            if (!tile.rows || !tile.cols) { continue; }
-            const int c_slot = (completed + slice) % s.shape.c_buffers;
-            const auto mask = DAYAN_RESOURCE_MASK(DAYAN_LOCAL_RESOURCE(4 + c_slot));
-            matmul_check(dayan_resource_wait(0, mask, phases, 0));
-            const uint64_t c = s.physical + s.c[c_slot] - s.local;
-            const uint64_t destination = s.output + tile.row * s.cfg->output_stride;
-            if (s.shape.post) {
-                const uint64_t up = c + M * c_stride;
-                // C swizzles permute 128B groups within each row, preserving K32 quantization groups.
-                switch (s.cfg->operation) {
-                    case 1: post_values<1>(c, up, tile.rows, slice_n, c_stride, s.cfg->output_type); break;
-                    case 2: post_values<2>(c, up, tile.rows, slice_n, c_stride, s.cfg->output_type); break;
-                    case 3: post_values<3>(c, up, tile.rows, slice_n, c_stride, s.cfg->output_type); break;
-                    default: post_values<0>(c, up, tile.rows, slice_n, c_stride, s.cfg->output_type); break;
-                }
-                dayan_wait_vec();
-            }
-            if (s.cfg->output_type == kDayanDataTypeMXFP4) {
-                const uint64_t packed = s.shape.products == 2 ? c + M * c_stride : s.packed;
-                const uint64_t packed_scales = packed + M * slice_n / 2;
-                // The up accumulator is dead after activation and can hold the packed result.
-                if (s.shape.products == 1) { dayan_wait_lsu(); }
-                const int columns = (tile.cols + 127) & ~127;
-                pack_quantized(c, packed, packed_scales, tile.rows, columns, c_stride, 128,
-                               slice_n / 2, M * 4, row_swizzle(c_stride));
-                dayan_wait_lsu();
-                store_quantized(packed, packed_scales, destination + tile.col / 2,
-                                s.output_scales + tile.col / 128 * s.cfg->output_scale_stride + tile.row * 4,
-                                tile.rows, columns, slice_n / 2, M * 4,
-                                s.cfg->output_stride, s.cfg->output_scale_stride);
-            } else if (s.cfg->output_type == kDayanDataTypeF32) {
-                set_lsu_matrix<0>(checksum, tile.rows, c_stride, c_stride, s.cfg->output_stride);
-                __tx_lsu_tcsr_write<LSU_URAMREADSWIZZLEMBS>(row_swizzle(c_stride));
-                store_matrix<0>(tile.cols * 4, tile.rows, c_stride, tile.rows, c, destination + tile.col * 4);
-            } else {
-                set_lsu_matrix<0>(checksum, tile.rows, 64, c_stride, s.cfg->output_stride);
-                __tx_lsu_tcsr_write<LSU_URAMREADSWIZZLEMBS>(row_swizzle(c_stride));
-                __tx_lsu_tcsr_write<LSU_INDIM0STRIDE>(128);
-                if (tile.cols >= 32) {
-                    __tx_lsu_tcsr_write<LSU_DIM0>(tile.cols / 32 - 1);
-                    __tx_lsu_dma_u2d<0>(destination + tile.col * 2, c);
-                }
-                if (tile.cols % 32) {
-                    __tx_lsu_tcsr_write<LSU_DIM0>(0);
-                    __tx_lsu_tcsr_write<LSU_REQUESTREADSIZE>((tile.cols % 32) * 2 - 1);
-                    __tx_lsu_tcsr_write<LSU_REQUESTWRITESIZE>((tile.cols % 32) * 2 - 1);
-                    __tx_lsu_dma_u2d<0>(destination + (tile.col + tile.cols / 32 * 32) * 2, c + tile.cols / 32 * 128);
-                }
-            }
-            matmul_check(dayan_resource_consume_lsu(mask));
-            phases ^= mask;
+    int c_slot_base = 0;
+    for (uint32_t expert = 0; expert < expert_count; ++expert) {
+        uint64_t m, out_ptr, out_scales_ptr;
+        if (s.grouped_offsets) {
+            const uint32_t begin = s.grouped_offsets[expert];
+            const uint32_t count = s.grouped_offsets[expert + 1] - begin;
+            if (count < s.grouped_min_m || count > s.grouped_max_m) { continue; }
+            m = count;
+            out_ptr = s.output + (uint64_t) begin * s.cfg->output_stride;
+            out_scales_ptr = s.output_scales ? s.output_scales + (uint64_t) begin * 4 : 0;
+        } else {
+            m = s.cfg->m;
+            out_ptr = s.output;
+            out_scales_ptr = s.output_scales;
         }
-        completed += first.users;
+        const uint64_t mt = (m + row_group - 1) >> row_group_shift;
+        for (uint64_t row_tile = 0; row_tile < mt; ++row_tile) {
+            for (uint64_t col_tile = 0; col_tile < (uint64_t) s.nt; ++col_tile) {
+                const Tile first = tile_at<M, N>(s, m, row_tile, col_tile, 0, s.lane_row, s.lane_col);
+                if (!first.rows || !first.cols) { continue; }
+                for (int slice = 0; slice < first.users; ++slice) {
+                    const Tile tile = slice == 0 ? first : tile_at<M, N>(s, m, row_tile, col_tile, 1, s.lane_row, s.lane_col);
+                    const int c_slot = slice == 0 ? c_slot_base : (c_slot_base + 1 < c_buffers ? c_slot_base + 1 : 0);
+                    const auto mask = DAYAN_RESOURCE_MASK(DAYAN_LOCAL_RESOURCE(4 + c_slot));
+                    matmul_check(dayan_resource_wait(0, mask, phases, 0));
+                    const uint64_t c = s.physical + s.c[c_slot] - s.local;
+                    const uint64_t destination = out_ptr + tile.row * s.cfg->output_stride;
+                    if (s.shape.post) {
+                        const uint64_t up = c + M * c_stride;
+                        // C swizzles permute 128B groups within each row, preserving K32 quantization groups.
+                        switch (s.cfg->operation) {
+                            case 1: post_values<1>(c, up, tile.rows, slice_n, c_stride, s.cfg->output_type); break;
+                            case 2: post_values<2>(c, up, tile.rows, slice_n, c_stride, s.cfg->output_type); break;
+                            case 3: post_values<3>(c, up, tile.rows, slice_n, c_stride, s.cfg->output_type); break;
+                            default: post_values<0>(c, up, tile.rows, slice_n, c_stride, s.cfg->output_type); break;
+                        }
+                        dayan_wait_vec();
+                    }
+                    if (s.cfg->output_type == kDayanDataTypeMXFP4) {
+                        const uint64_t packed = s.shape.products == 2 ? c + M * c_stride : s.packed;
+                        const uint64_t packed_scales = packed + M * slice_n / 2;
+                        // The up accumulator is dead after activation and can hold the packed result.
+                        if (s.shape.products == 1) { dayan_wait_lsu(); }
+                        const int columns = (tile.cols + 127) & ~127;
+                        pack_quantized(c, packed, packed_scales, tile.rows, columns, c_stride, 128,
+                                       slice_n / 2, M * 4, s.c_swizzle);
+                        dayan_wait_lsu();
+                        store_quantized(packed, packed_scales, destination + tile.col / 2,
+                                        out_scales_ptr + tile.col / 128 * s.cfg->output_scale_stride + tile.row * 4,
+                                        tile.rows, columns, slice_n / 2, M * 4,
+                                        s.cfg->output_stride, s.cfg->output_scale_stride);
+                    } else if (s.cfg->output_type == kDayanDataTypeF32) {
+                        set_lsu_matrix<0>(checksum, tile.rows, c_stride, c_stride, s.cfg->output_stride);
+                        __tx_lsu_tcsr_write<LSU_URAMREADSWIZZLEMBS>(s.c_swizzle);
+                        store_matrix<0>(tile.cols * 4, tile.rows, c_stride, tile.rows, c, destination + tile.col * 4);
+                    } else {
+                        set_lsu_matrix<0>(checksum, tile.rows, 64, c_stride, s.cfg->output_stride);
+                        __tx_lsu_tcsr_write<LSU_URAMREADSWIZZLEMBS>(s.c_swizzle);
+                        __tx_lsu_tcsr_write<LSU_INDIM0STRIDE>(128);
+                        if (tile.cols >= 32) {
+                            __tx_lsu_tcsr_write<LSU_DIM0>(tile.cols / 32 - 1);
+                            __tx_lsu_dma_u2d<0>(destination + tile.col * 2, c);
+                        }
+                        if (tile.cols % 32) {
+                            __tx_lsu_tcsr_write<LSU_DIM0>(0);
+                            __tx_lsu_tcsr_write<LSU_REQUESTREADSIZE>((tile.cols % 32) * 2 - 1);
+                            __tx_lsu_tcsr_write<LSU_REQUESTWRITESIZE>((tile.cols % 32) * 2 - 1);
+                            __tx_lsu_dma_u2d<0>(destination + (tile.col + tile.cols / 32 * 32) * 2, c + tile.cols / 32 * 128);
+                        }
+                    }
+                    matmul_check(dayan_resource_consume_lsu(mask));
+                    phases ^= mask;
+                }
+                completed += first.users;
+                c_slot_base += first.users;
+                while (c_slot_base >= c_buffers) { c_slot_base -= c_buffers; }
+            }
+        }
     }
+    (void) completed;
     dayan_wait_lsu();
 }
 
@@ -473,9 +619,19 @@ static int run_tiled(State & s) {
     constexpr int slice_n = N / 2, c_stride = N * 2;
     const auto * cfg = s.cfg;
     const auto & shape = s.shape;
-    s.kt = (cfg->k + shape.k - 1) / shape.k;
-    s.nt = (cfg->n + s.grid_cols * N - 1) / (s.grid_cols * N);
-    s.tiles = (cfg->m + s.grid_rows * M - 1) / (s.grid_rows * M) * s.nt;
+    s.kt = (int) ((cfg->k + shape.k - 1) / shape.k);
+    s.nt = (int) ((cfg->n + (uint64_t) s.grid_cols * N - 1) / ((uint64_t) s.grid_cols * N));
+    s.grid_rows_shift = s.grid_rows == 2 ? 1 : 0;
+    s.grid_cols_shift = -1;
+    if (s.grid_cols > 0 && (s.grid_cols & (s.grid_cols - 1)) == 0) {
+        s.grid_cols_shift = log2_pow2(s.grid_cols);
+    }
+    s.lane_row = s.grid_cols_shift >= 0 ? (int) (s.task >> s.grid_cols_shift) : (int) (s.task / s.grid_cols);
+    s.lane_col = s.grid_cols_shift >= 0 ? (int) (s.task & (s.grid_cols - 1)) : (int) (s.task % s.grid_cols);
+    s.input_swizzle = row_swizzle(shape.input_stride);
+    s.c_swizzle = row_swizzle(c_stride);
+    s.load_phases[0] = 0;
+    s.load_phases[1] = 0;
     s.physical = (uintptr_t) dayan_uram_base();
     s.local = s.physical & (Constants::kUramWindowStride - 1);
     uint64_t address = s.local;
@@ -513,6 +669,7 @@ static int run_tiled(State & s) {
         matmul_check(dayan_cluster_sync());
     }
     if constexpr (M == 8) {
+        if (s.grouped_offsets) { return -22; }
         load<M, N, false>(&s);
         load<M, N, true>(&s);
         calculate<M, N>(s);
@@ -552,24 +709,7 @@ static int run_tiled(State & s) {
     return 0;
 }
 
-static int run(const DayanMxfp4Config * cfg, const void * a, const void * as, const void * b, const void * bs,
-               const void * up, const void * ups, void * output, void * output_scales, Phases * phases = nullptr) {
-    Phases local_phases;
-    State s = {};
-    s.cfg = cfg;
-    s.phases = phases ? phases : &local_phases;
-    s.input[0] = (uintptr_t) a; s.input[1] = (uintptr_t) b; s.input[2] = (uintptr_t) up;
-    s.scales[0] = (uintptr_t) as; s.scales[1] = (uintptr_t) bs; s.scales[2] = (uintptr_t) ups;
-    s.output = (uintptr_t) output; s.output_scales = (uintptr_t) output_scales;
-    s.tasks = (uint64_t) dayan_task_dim(DAYAN_TASK_X) * dayan_task_dim(DAYAN_TASK_Y);
-    s.task = dayan_task_id(DAYAN_TASK_X) + (uint64_t) dayan_task_dim(DAYAN_TASK_X) * dayan_task_id(DAYAN_TASK_Y);
-    DAYAN_PARAMS_IF(!s.tasks || dayan_task_dim(DAYAN_TASK_Z) != 1) { return -22; }
-    s.grid_rows = s.tasks == 4 && cfg->m >= 64 ? 2 : 1;
-    s.grid_cols = s.tasks / s.grid_rows;
-    const bool decode = cfg->m == 1 && cfg->weight_type == kDayanDataTypeMXFP4;
-    s.share = cfg->share_inputs && !decode && s.tasks == 4 && dayan_task_mode() == 4;
-    s.shape = DayanMxfp4Tile::make(cfg->m, cfg->n, cfg->k, cfg->weight_type == kDayanDataTypeMXFP4,
-                                 cfg->operation >= 2 ? 2 : 1, cfg->operation != 0 || cfg->output_type != kDayanDataTypeF32, s.tasks, dayan_uram_size());
+static int dispatch_tiled(State & s) {
     switch (s.shape.m) {
         case 8: return run_tiled<8, 2048>(s);
         case 512: return run_tiled<512, 512>(s);
@@ -594,6 +734,109 @@ static int run(const DayanMxfp4Config * cfg, const void * a, const void * as, co
                 default: return -22;
             }
     }
+}
+
+static int run(const DayanMxfp4Config * cfg, const void * a, const void * as, const void * b, const void * bs,
+               const void * up, const void * ups, void * output, void * output_scales, Phases * phases = nullptr) {
+    Phases local_phases;
+    State s = {};
+    s.cfg = cfg;
+    s.phases = phases ? phases : &local_phases;
+    s.input[0] = (uintptr_t) a; s.input[1] = (uintptr_t) b; s.input[2] = (uintptr_t) up;
+    s.scales[0] = (uintptr_t) as; s.scales[1] = (uintptr_t) bs; s.scales[2] = (uintptr_t) ups;
+    s.output = (uintptr_t) output; s.output_scales = (uintptr_t) output_scales;
+    s.tasks = (uint64_t) dayan_task_dim(DAYAN_TASK_X) * dayan_task_dim(DAYAN_TASK_Y);
+    s.task = dayan_task_id(DAYAN_TASK_X) + (uint64_t) dayan_task_dim(DAYAN_TASK_X) * dayan_task_id(DAYAN_TASK_Y);
+    DAYAN_PARAMS_IF(!s.tasks || dayan_task_dim(DAYAN_TASK_Z) != 1) { return -22; }
+    s.grid_rows = s.tasks == 4 && cfg->m >= 64 ? 2 : 1;
+    s.grid_cols = (int) (s.tasks / s.grid_rows);
+    const bool decode = cfg->m == 1 && cfg->weight_type == kDayanDataTypeMXFP4;
+    s.share = cfg->share_inputs && !decode && s.tasks == 4 && dayan_task_mode() == 4;
+    s.shape = DayanMxfp4Tile::make(cfg->m, cfg->n, cfg->k, cfg->weight_type == kDayanDataTypeMXFP4,
+                                   cfg->operation >= 2 ? 2 : 1, cfg->operation != 0 || cfg->output_type != kDayanDataTypeF32, s.tasks, dayan_uram_size());
+    return dispatch_tiled(s);
+}
+
+static int run_grouped(const DayanMxfp4Config * cfg, const void * a, const void * as,
+                       const void * b, const void * bs, const void * up, const void * ups,
+                       void * output, void * output_scales,
+                       const uint32_t * offsets, uint32_t experts, Phases * phases = nullptr) {
+    DAYAN_PARAMS_IF(!cfg || !offsets) { return -22; }
+    const uint64_t tasks = (uint64_t) dayan_task_dim(DAYAN_TASK_X) * dayan_task_dim(DAYAN_TASK_Y);
+    const uint64_t task = dayan_task_id(DAYAN_TASK_X) + (uint64_t) dayan_task_dim(DAYAN_TASK_X) * dayan_task_id(DAYAN_TASK_Y);
+    DAYAN_PARAMS_IF(!tasks || dayan_task_dim(DAYAN_TASK_Z) != 1) { return -22; }
+    if (!experts) { return 0; }
+
+    struct Bucket {
+        uint32_t min_m, max_m;
+        int grid_rows;
+        DayanMxfp4Tile shape;
+    };
+    const uint32_t range_min[5] = {1U, 33U, 64U, 129U, 257U};
+    const uint32_t range_max[5] = {32U, 63U, 128U, 256U, UINT32_MAX};
+    const uint64_t query_m[5] = {32ULL, 63ULL, 128ULL, 256ULL, 512ULL};
+
+    const bool scales = cfg->weight_type == kDayanDataTypeMXFP4;
+    const int products = cfg->operation >= 2 ? 2 : 1;
+    const bool has_post = cfg->operation != 0 || cfg->output_type != kDayanDataTypeF32;
+    const uint64_t uram_size = dayan_uram_size();
+
+    Bucket buckets[5];
+    int bucket_count = 0;
+    for (int i = 0; i < 5; ++i) {
+        const int grid_rows = tasks == 4 && query_m[i] >= 64 ? 2 : 1;
+        const DayanMxfp4Tile shape = DayanMxfp4Tile::make(
+            query_m[i], cfg->n, cfg->k, scales, products, has_post, tasks, uram_size);
+        if (bucket_count > 0) {
+            Bucket & prev = buckets[bucket_count - 1];
+            if (prev.grid_rows == grid_rows &&
+                prev.shape.m == shape.m &&
+                prev.shape.n == shape.n &&
+                prev.shape.k == shape.k &&
+                prev.shape.c_buffers == shape.c_buffers) {
+                prev.max_m = range_max[i];
+                continue;
+            }
+        }
+        buckets[bucket_count++] = {range_min[i], range_max[i], grid_rows, shape};
+    }
+
+    Phases local_phases;
+    Phases * active_phases = phases ? phases : &local_phases;
+    const bool can_share = cfg->share_inputs && tasks == 4 && dayan_task_mode() == 4;
+
+    for (int bi = 0; bi < bucket_count; ++bi) {
+        const Bucket & bucket = buckets[bi];
+        bool has_work = false;
+        for (uint32_t expert = 0; expert < experts; ++expert) {
+            const uint32_t count = offsets[expert + 1] - offsets[expert];
+            if (count >= bucket.min_m && count <= bucket.max_m) {
+                has_work = true;
+                break;
+            }
+        }
+        if (!has_work) { continue; }
+
+        State s = {};
+        s.cfg = cfg;
+        s.phases = active_phases;
+        s.input[0] = (uintptr_t) a; s.input[1] = (uintptr_t) b; s.input[2] = (uintptr_t) up;
+        s.scales[0] = (uintptr_t) as; s.scales[1] = (uintptr_t) bs; s.scales[2] = (uintptr_t) ups;
+        s.output = (uintptr_t) output; s.output_scales = (uintptr_t) output_scales;
+        s.tasks = tasks;
+        s.task = task;
+        s.grid_rows = bucket.grid_rows;
+        s.grid_cols = (int) (tasks / bucket.grid_rows);
+        s.share = can_share;
+        s.shape = bucket.shape;
+        s.grouped_offsets = offsets;
+        s.grouped_experts = experts;
+        s.grouped_min_m = bucket.min_m;
+        s.grouped_max_m = bucket.max_m;
+        const int status = dispatch_tiled(s);
+        if (status < 0) { return status; }
+    }
+    return 0;
 }
 } // namespace ggml_dayan_mxfp4_detail
 #endif

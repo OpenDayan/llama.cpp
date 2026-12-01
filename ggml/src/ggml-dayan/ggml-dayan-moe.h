@@ -735,23 +735,13 @@ static int run_mul_mat_id_mxfp4_grouped(const DayanMxfp4MoeConfig * config, cons
     batch.a_scale_stride = input_layout.scale_stride;
     batch.output_stride = mm.output_type == kDayanDataTypeMXFP4 ? output_layout.row_stride : mm.n * sizeof(float);
     batch.output_scale_stride = mm.output_type == kDayanDataTypeMXFP4 ? output_layout.scale_stride : 0;
-    for (uint32_t expert = 0; expert < r.experts; ++expert) {
-        const uint32_t begin = offsets[expert];
-        const uint32_t count = offsets[expert + 1] - begin;
-        if (!count) { continue; }
-        batch.m = count;
-        status = ggml_dayan_mxfp4_detail::run(
-            &batch, (const void *) (grouped_a + (uint64_t) begin * input_layout.row_stride),
-            (const void *) (grouped_as + (uint64_t) begin * 4),
-            (const char *) b + (uint64_t) expert * mm.n * mm.b_stride,
-            (const char *) bs + (uint64_t) expert * mm.n * 4,
-            (const char *) up + (uint64_t) expert * mm.n * mm.b_stride,
-            (const char *) ups + (uint64_t) expert * mm.n * 4,
-            (void *) (grouped_output + (uint64_t) begin * batch.output_stride),
-            mm.output_type == kDayanDataTypeMXFP4 ? (void *) (grouped_output_scales + (uint64_t) begin * 4) : nullptr,
-            &phases);
-        if (status < 0) { return status; }
-    }
+    status = ggml_dayan_mxfp4_detail::run_grouped(
+        &batch, (const void *) grouped_a, (const void *) grouped_as,
+        b, bs, up, ups,
+        (void *) grouped_output,
+        mm.output_type == kDayanDataTypeMXFP4 ? (void *) grouped_output_scales : nullptr,
+        offsets, r.experts, &phases);
+    if (status < 0) { return status; }
     status = dayan_cluster_sync();
     if (status < 0) { return status; }
     moe_permute_rows(config, workspace, output, scales, (void *) grouped_output, (void *) grouped_output_scales, true);
