@@ -644,24 +644,43 @@ static inline void issue_chunk_identity(long output) {
     start_vec_block(instructions, instructions, instructions, instructions, instructions);
 }
 
+// Forward substitution of the unit lower-triangular system, one identity row (right-hand
+// side) per outer iteration and one elimination step per inner iteration:
+// x -= x[step] * KK[step].  Row j starts as e_j, so x[step] is zero for every step below j
+// and those steps change nothing.  The VEC loop is rectangular, so the rows are taken in
+// groups of kInverseGroupRows and each group starts at its first row's step: 2481 inner
+// iterations for a full chunk instead of 4032, with the same result bit for bit.  Rows from
+// rows - 1 up have no step left and stay identity rows.
+constexpr long kInverseGroupRows = 16;
+
 static inline void issue_chunk_inverse(const GdnChunk & chunk, long output) {
     if (chunk.rows <= 1) {
         return;
     }
     configure_vec_outer(kChunkTokens);
-    __tx_vec_tcsr_write<kVecDim0>(chunk.rows - 2);
     configure_vec_iterator<kVecS0Base>(1, 0, 0, 0);
     configure_vec_iterator<kVecV0Base>(kChunkStride, 0, 0, 0);
     configure_vec_iterator<kVecV1Base>(0, 0, kChunkStride, 0);
-    begin_vec_block(7);
-    __tx_vec_lsu_u2v<1, 1>(uram_address(output));
-    __tx_vec_s_iter_gets<0, 0, 0, 0>();
-    __tx_vec_shuffle_broadcast_dyn<0, 16, 0>();
-    __tx_vec_lsu_u2v<0, 0>(uram_address(kChunkKK));
-    __tx_vec_vv_fp32_mul<0, 0, 1, 0>();
-    __tx_vec_vv_fp32_sub<1, 16, 0, 0>();
-    __tx_vec_lsu_v2u<16, 1>(uram_address(output));
-    start_vec_block(1, 1, 6, 6, 7);
+    for (long first = 0; first + 1 < chunk.rows; first += kInverseGroupRows) {
+        const long steps = chunk.rows - 1 - first;
+        const long rows  = steps < kInverseGroupRows ? steps : kInverseGroupRows;
+        if (first != 0) {
+            // The next group reprograms the loop bounds; let the Hart go meanwhile.
+            dayan_wait_vec();
+        }
+        __tx_vec_tcsr_write<kVecDim2>(rows - 1);
+        __tx_vec_tcsr_write<kVecDim0>(steps - 1);
+        __tx_vec_tcsr_write<kVecS0Base>(first);
+        begin_vec_block(7);
+        __tx_vec_lsu_u2v<1, 1>(uram_address(output + first * kChunkStride));
+        __tx_vec_s_iter_gets<0, 0, 0, 0>();
+        __tx_vec_shuffle_broadcast_dyn<0, 16, 0>();
+        __tx_vec_lsu_u2v<0, 0>(uram_address(kChunkKK + first * kChunkStride));
+        __tx_vec_vv_fp32_mul<0, 0, 1, 0>();
+        __tx_vec_vv_fp32_sub<1, 16, 0, 0>();
+        __tx_vec_lsu_v2u<16, 1>(uram_address(output + first * kChunkStride));
+        start_vec_block(1, 1, 6, 6, 7);
+    }
 }
 
 static inline void solve_chunk_mat(const GdnChunk & chunk, long & checksum) {
