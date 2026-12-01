@@ -366,21 +366,7 @@ static void matmul_load(void * argument) {
                         const uint64_t src = s.input[b ? 1 + product : 0] + (b ? n.col : n.row) * stride + (uint64_t) n.step * s.tile_k * 2;
                         set_lsu_matrix<0>(checksum, rows, s.tile_k * 2, stride, row_stride);
                         __tx_lsu_tcsr_write<LSU_URAMWRITESWIZZLEMBS>(b ? s.b_swizzle : s.a_swizzle);
-                        if (b && s.a_cache) {
-                            // Interleave rows and 4 KiB halves without changing the MAT layout.
-                            __tx_lsu_tcsr_write<LSU_DIM0>(rows - 1);
-                            __tx_lsu_tcsr_write<LSU_DIM1>(1);
-                            __tx_lsu_tcsr_write<LSU_DIM2>(63);
-                            __tx_lsu_tcsr_write<LSU_INDIM0STRIDE>(stride);
-                            __tx_lsu_tcsr_write<LSU_INDIM1STRIDE>(4096);
-                            __tx_lsu_tcsr_write<LSU_INDIM2STRIDE>(64);
-                            __tx_lsu_tcsr_write<LSU_OUTDIM0STRIDE>(row_stride);
-                            __tx_lsu_tcsr_write<LSU_OUTDIM1STRIDE>(4096);
-                            __tx_lsu_tcsr_write<LSU_OUTDIM2STRIDE>(64);
-                            __tx_lsu_dma_d2u<0>((long) dst.uram, (long) src);
-                        } else {
-                            load_matrix<0>(n.inner * 2, rows, s.tile_k * 2, rows, dst.uram, src);
-                        }
+                        load_matrix<0>(n.inner * 2, rows, s.tile_k * 2, rows, dst.uram, src);
                     }
                     if (active) {
                         matmul_check(dayan_resource_produce_lsu(dst.resource, users, 0));
@@ -569,6 +555,138 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
         }
     }
     matrix.m *= group2 * group3;
+    if constexpr (Inference && Cores == 1 && Products == 1 && !HasEpilogue &&
+                  OutputBytes == sizeof(float) && InputLoader == nullptr) {
+        if (matrix.m == 1 && ne2 == 1 && ne3 == 1 &&
+            matrix.k >= 256 && matrix.k <= 8192 && (matrix.k & 31) == 0 &&
+            (config->bt_stride & 63) == 0) {
+            const uintptr_t uram_base = (uintptr_t) dayan_uram_base();
+            const uint64_t physical = uram_base + config->uram_offset;
+            const uint64_t uram = physical & (Constants::kUramWindowStride - 1);
+            const int tile_k = matrix.k <= 4096 ? (int) matrix.k : 4096;
+            const uint64_t skew = available_uram < 1536U * 1024U ? 64U : 128U;
+            uint64_t b_stride = (uint64_t) tile_k * sizeof(uint16_t);
+            if ((b_stride & (2U * skew - 1U)) == 0U) {
+                b_stride += skew;
+            }
+            const uint64_t a_bytes = matrix.k * sizeof(uint16_t);
+            int slice_n = 256;
+            int c_columns = 0;
+            uint64_t b_bytes = 0;
+            uint64_t c_bytes = 0;
+            uint64_t total_bytes = 0;
+            while (slice_n >= 16) {
+                c_columns = (int) align_up((uint64_t) slice_n, Constants::kVecLanes) + 32;
+                b_bytes = (uint64_t) slice_n * b_stride;
+                c_bytes = (uint64_t) c_columns * sizeof(float);
+                total_bytes = 2U * b_bytes + 2U * c_bytes + a_bytes;
+                if (total_bytes <= available_uram && uram + total_bytes <= Constants::kUramWindowStride) {
+                    break;
+                }
+                slice_n >>= 1;
+            }
+            if (uram_base && slice_n >= 16) {
+                const uint64_t b_buf[2] = {uram, uram + b_bytes};
+                const uint64_t c_buf[2] = {b_buf[1] + b_bytes, b_buf[1] + b_bytes + c_bytes};
+                const uint64_t a_buf = c_buf[1] + c_bytes;
+                const uint64_t c_stride = c_bytes;
+                const uint64_t n_tiles = (matrix.n + (uint64_t) slice_n - 1U) / (uint64_t) slice_n;
+                const int kt = (int) ((matrix.k + (uint64_t) tile_k - 1U) / (uint64_t) tile_k);
+                const uint64_t total_steps = n_tiles * (uint64_t) kt;
+
+                long checksum = 0;
+                set_lsu_matrix<0>(checksum, 1, a_bytes, a_bytes, a_bytes);
+                load_matrix<0>(a_bytes, 1, a_bytes, 1, a_buf, (uintptr_t) a);
+
+                const int first_cols = extent((int64_t) matrix.n, slice_n);
+                const int first_inner = extent((int64_t) matrix.k, tile_k);
+                set_lsu_matrix<0>(checksum, first_cols, (uint64_t) first_inner * sizeof(uint16_t),
+                                  config->bt_stride, b_stride);
+                __tx_lsu_dma_d2u<0>((long) b_buf[0], (long) (uintptr_t) bt0);
+
+                __tx_mat_tcsr_write<MAT_ASTRIDE>((uint64_t) tile_k * sizeof(uint16_t));
+                __tx_mat_tcsr_write<MAT_BSTRIDE>(b_stride);
+                __tx_mat_tcsr_write<MAT_CSTRIDE>(c_stride);
+                __tx_mat_tcsr_write<MAT_ASWIZZLEMBS>(0);
+                __tx_mat_tcsr_write<MAT_BSWIZZLEMBS>(0);
+                __tx_mat_tcsr_write<MAT_CSWIZZLEMBS>(0);
+                __tx_mat_tcsr_write<MAT_PERSISTENTMODE>(0);
+                __tx_mat_tcsr_write<MAT_DATATYPE>(Format::kMatDataType);
+                __tx_mat_tcsr_write<MAT_M>(0);
+
+                bool has_store = false;
+                uint64_t store_c = 0;
+                uint64_t store_col = 0;
+                int store_cols = 0;
+                uint64_t n_tile = 0;
+                int k_step = 0;
+
+                for (uint64_t idx = 0; idx < total_steps; ++idx) {
+                    const int cur = (int) (idx & 1U);
+                    const int c_slot = (int) (n_tile & 1U);
+                    const uint64_t col = n_tile * (uint64_t) slice_n;
+                    const int cols = extent((int64_t) matrix.n - (int64_t) col, slice_n);
+                    const int inner = extent((int64_t) matrix.k - (int64_t) k_step * tile_k, tile_k);
+
+                    uint64_t next_n_tile = n_tile;
+                    int next_k_step = k_step + 1;
+                    if (next_k_step == kt) {
+                        next_k_step = 0;
+                        ++next_n_tile;
+                    }
+
+                    dayan_wait_lsu();
+
+                    __tx_mat_tcsr_write<MAT_N>(cols - 1);
+                    __tx_mat_tcsr_write<MAT_K>(inner - 1);
+                    const uint64_t a_ptr = a_buf + (uint64_t) k_step * (uint64_t) tile_k * sizeof(uint16_t);
+                    if (k_step == 0) {
+                        __tx_mat_mm<0>((long) c_buf[c_slot], (long) a_ptr, (long) b_buf[cur]);
+                    } else {
+                        __tx_mat_mma<0>((long) c_buf[c_slot], (long) a_ptr, (long) b_buf[cur]);
+                    }
+
+                    if (idx + 1U < total_steps) {
+                        const uint64_t next_col = next_n_tile * (uint64_t) slice_n;
+                        const int next_cols = extent((int64_t) matrix.n - (int64_t) next_col, slice_n);
+                        const int next_inner = extent((int64_t) matrix.k - (int64_t) next_k_step * tile_k, tile_k);
+                        const uint64_t b_src = (uintptr_t) bt0 + next_col * config->bt_stride +
+                                               (uint64_t) next_k_step * (uint64_t) tile_k * sizeof(uint16_t);
+                        set_lsu_matrix<0>(checksum, next_cols, (uint64_t) next_inner * sizeof(uint16_t),
+                                          config->bt_stride, b_stride);
+                        __tx_lsu_dma_d2u<0>((long) b_buf[cur ^ 1], (long) b_src);
+                    }
+
+                    if (has_store) {
+                        set_lsu_matrix<0>(checksum, 1, c_stride, c_stride, config->output_stride);
+                        store_matrix<0>((uint64_t) store_cols * sizeof(float), 1, c_stride, 1,
+                                        store_c, (uintptr_t) output + store_col * sizeof(float));
+                        has_store = false;
+                    }
+
+                    dayan_wait_mat();
+
+                    if (k_step + 1 == kt) {
+                        has_store = true;
+                        store_c = c_buf[c_slot];
+                        store_col = col;
+                        store_cols = cols;
+                    }
+
+                    n_tile = next_n_tile;
+                    k_step = next_k_step;
+                }
+
+                if (has_store) {
+                    set_lsu_matrix<0>(checksum, 1, c_stride, c_stride, config->output_stride);
+                    store_matrix<0>((uint64_t) store_cols * sizeof(float), 1, c_stride, 1,
+                                    store_c, (uintptr_t) output + store_col * sizeof(float));
+                }
+                dayan_wait_lsu();
+                return 0;
+            }
+        }
+    }
     MatmulPhases local_phases;
     MatmulCluster * cluster = Cores == 4 ? &dayan_cluster_state(config->cluster_workspace) : nullptr;
     MatmulState s = {};

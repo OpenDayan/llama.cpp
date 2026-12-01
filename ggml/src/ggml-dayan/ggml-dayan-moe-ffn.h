@@ -96,14 +96,9 @@ static void load_weights(void * argument) {
                         const int operand = stage ? 2 : product;
                         const uint64_t row = (uint64_t) s.ids[expert] * cfg.n + col;
                         const uint64_t target = s.local + l.b[buffer] + (first + product) * l.columns * l.b_stride;
-                        set_lsu_matrix<0>(checksum, columns, l.b_stride, cfg.b_stride, l.b_stride);
+                        const uint64_t row_bytes = mx ? (uint64_t) inner / 2 : (uint64_t) inner * 2;
+                        set_lsu_matrix<0>(checksum, columns, row_bytes, cfg.b_stride, l.b_stride);
                         __tx_lsu_tcsr_write<LSU_URAMWRITESWIZZLEMBS>(kWeightSwizzle);
-                        __tx_lsu_tcsr_write<LSU_DIM0>(columns - 1);
-                        __tx_lsu_tcsr_write<LSU_DIM1>((mx ? inner / 2 : inner * 2) / 64 - 1);
-                        __tx_lsu_tcsr_write<LSU_INDIM0STRIDE>(cfg.b_stride);
-                        __tx_lsu_tcsr_write<LSU_INDIM1STRIDE>(64);
-                        __tx_lsu_tcsr_write<LSU_OUTDIM0STRIDE>(l.b_stride);
-                        __tx_lsu_tcsr_write<LSU_OUTDIM1STRIDE>(64);
                         __tx_lsu_dma_d2u<0>((long) target, (long) (s.weight[operand] + row * cfg.b_stride + (mx ? step / 2 : step * 2)));
                         if (mx) {
                             const uint64_t scales = s.local + l.bs[buffer] + (first + product) * l.columns * l.inner / 32;
