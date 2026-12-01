@@ -781,6 +781,26 @@ static inline void run_get_rows_mxfp4(const DayanRowsConfig * config, const void
     }
 }
 
+template <typename RowType, typename IndexType>
+static inline void get_rows_gather_uram(uint64_t src_uram, uint64_t idx_uram, uint64_t dst_uram,
+                                        uint64_t batch, uint32_t src_stride, uint32_t dst_stride) {
+    const volatile RowType * src = (const volatile RowType *) (uintptr_t) src_uram;
+    const volatile IndexType * idx = (const volatile IndexType *) (uintptr_t) idx_uram;
+    volatile RowType * dst = (volatile RowType *) (uintptr_t) dst_uram;
+    for (uint64_t b = 0; b < batch; ++b) {
+        const volatile RowType * group_src = src + b * src_stride;
+        const volatile IndexType * group_idx = idx + b * dst_stride;
+        volatile RowType * group_dst = dst + b * dst_stride;
+        for (uint32_t c = 0; c < dst_stride; ++c) {
+            const int64_t sel = (int64_t) group_idx[c];
+            if (sel < 0 || (uint64_t) sel >= src_stride) {
+                DAYAN_PARAMS_ERROR();
+            }
+            group_dst[c] = group_src[(uint64_t) sel];
+        }
+    }
+}
+
 static void get_rows_worker(void * argument) {
     const auto & args = *(const GetRowsWorkerArgs *) argument;
     const DayanRowsConfig * config = args.config;
@@ -816,6 +836,94 @@ static void get_rows_worker(void * argument) {
     const bool disjoint = source_address < output_address ? output_address - source_address >= source_bytes :
                                                               source_address - output_address >= output_bytes;
     if (config->source_type == config->destination_type && disjoint) {
+        if ((source_row_bytes == sizeof(uint32_t) || source_row_bytes == sizeof(uint16_t)) &&
+            config->index_ne[2] != 0 && config->source_ne[0] != 0 && config->source_ne[1] != 0) {
+            const uint32_t index_bytes = memory_type_bytes(config->index_type);
+            const uint64_t total_groups = (uint64_t) config->index_ne[1] * config->index_ne[2];
+            const uint64_t group_src_bytes = (uint64_t) config->source_ne[0] * source_row_bytes;
+            const uint64_t group_idx_bytes = (uint64_t) config->index_ne[0] * index_bytes;
+            const uint64_t group_dst_bytes = (uint64_t) config->index_ne[0] * source_row_bytes;
+            const uint64_t per_group = group_src_bytes + group_idx_bytes + group_dst_bytes;
+            if (total_groups <= config->rows &&
+                config->rows == total_groups * config->index_ne[0] &&
+                config->index_nb[0] == index_bytes &&
+                config->index_ne[1] <= config->source_ne[1] &&
+                config->source_rows / config->source_ne[0] >=
+                    (uint64_t) config->source_ne[1] * (config->index_ne[2] - 1U) + config->index_ne[1] &&
+                (config->index_ne[1] == 1U || memory_stride_fits(config->index_nb[1])) &&
+                group_src_bytes <= 16384U && per_group + 192U <= GetRowsLayout::kWorkerBytes) {
+                const uint64_t max_batch = (GetRowsLayout::kWorkerBytes - 192U) / per_group;
+                const uint64_t group_begin = total_groups * task / tasks;
+                const uint64_t group_end = total_groups * (task + 1) / tasks;
+                const uint32_t src_stride = config->source_ne[0];
+                const uint32_t dst_stride = config->index_ne[0];
+                const bool i32_idx = config->index_type == kDayanDataTypeI32;
+                const bool u32_row = source_row_bytes == sizeof(uint32_t);
+                for (uint64_t group = group_begin; group < group_end;) {
+                    const uint32_t index1 = (uint32_t) (group % config->index_ne[1]);
+                    const uint32_t index2 = (uint32_t) (group / config->index_ne[1]);
+                    uint64_t batch = group_end - group;
+                    if (batch > max_batch) { batch = max_batch; }
+                    const uint64_t dim1_rem = config->index_ne[1] - index1;
+                    if (batch > dim1_rem) { batch = dim1_rem; }
+
+                    const uint64_t src_uram = uram;
+                    const uint64_t idx_uram = align_up(src_uram + batch * group_src_bytes, 64);
+                    const uint64_t dst_uram = align_up(idx_uram + batch * group_idx_bytes, 64);
+
+                    const uint64_t src_base_row =
+                        (uint64_t) config->source_ne[0] * (index1 + (uint64_t) config->source_ne[1] * index2);
+                    memory_load_bytes(src_uram, (const char *) source + src_base_row * source_row_bytes,
+                                      batch * group_src_bytes);
+
+                    const char * idx_dram = (const char *) indices +
+                                            (uint64_t) index1 * config->index_nb[1] +
+                                            (uint64_t) index2 * config->index_nb[2];
+                    if (batch == 1 || config->index_nb[1] == group_idx_bytes) {
+                        memory_load_bytes(idx_uram, idx_dram, batch * group_idx_bytes);
+                    } else {
+                        const uint64_t whole = group_idx_bytes / 64U;
+                        const uint32_t tail = (uint32_t) (group_idx_bytes % 64U);
+                        if (whole != 0U) {
+                            configure_memory_lsu_3d<1>((uint32_t) whole, 64, 64,
+                                                       (uint32_t) batch, config->index_nb[1], group_idx_bytes,
+                                                       1, 0, 0, 64, 64);
+                            __tx_lsu_dma_d2u<1>((long) idx_uram, (long) idx_dram);
+                        }
+                        if (tail != 0U) {
+                            configure_memory_lsu<1>((uint32_t) batch, config->index_nb[1], group_idx_bytes,
+                                                    tail, tail);
+                            __tx_lsu_dma_d2u<1>((long) (idx_uram + whole * 64U),
+                                                (long) (idx_dram + whole * 64U));
+                        }
+                        dayan_wait_lsu();
+                    }
+
+                    if (u32_row) {
+                        if (i32_idx) {
+                            get_rows_gather_uram<uint32_t, int32_t>(src_uram, idx_uram, dst_uram,
+                                                                    batch, src_stride, dst_stride);
+                        } else {
+                            get_rows_gather_uram<uint32_t, int64_t>(src_uram, idx_uram, dst_uram,
+                                                                    batch, src_stride, dst_stride);
+                        }
+                    } else {
+                        if (i32_idx) {
+                            get_rows_gather_uram<uint16_t, int32_t>(src_uram, idx_uram, dst_uram,
+                                                                    batch, src_stride, dst_stride);
+                        } else {
+                            get_rows_gather_uram<uint16_t, int64_t>(src_uram, idx_uram, dst_uram,
+                                                                    batch, src_stride, dst_stride);
+                        }
+                    }
+
+                    __asm__ volatile("" ::: "memory");
+                    memory_store_bytes((char *) output + group * group_dst_bytes, dst_uram, batch * group_dst_bytes);
+                    group += batch;
+                }
+                return;
+            }
+        }
         bool issued = false;
         const uint64_t end = (uint64_t) config->rows * (task + 1) / tasks;
         for (uint64_t row = (uint64_t) config->rows * task / tasks; row < end;) {

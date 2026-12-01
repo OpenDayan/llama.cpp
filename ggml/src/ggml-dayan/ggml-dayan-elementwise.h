@@ -247,6 +247,93 @@ static void run_binary_f32(const DayanBinaryConfig * config,
         }
         return;
     }
+    if (!config->left_nb[0] && !config->right_nb[0] && config->right_ne[0] == 1 &&
+        config->right_ne[1] == config->ne[1] && config->right_ne[2] == config->ne[2] &&
+        config->right_ne[3] == config->ne[3] &&
+        config->ne[0] % Constants::kVecLanes == 0 && config->ne[0] <= NormalizationLayout::kTileElements) {
+        constexpr uint64_t kPackedScalars = 1024;
+        constexpr uint64_t kPackedBytes   = kPackedScalars * sizeof(float);
+        constexpr uint64_t kMaxVecRows    = 512;
+        const uint64_t width      = config->ne[0];
+        const uint64_t row_bytes  = width * sizeof(float);
+        const uint64_t rows       = config->elements / width;
+        const uint64_t uram_bytes = native_uram_size(context);
+        const uint64_t per_row    = 3 * row_bytes + 64;
+        if (uram_bytes > kPackedBytes && uram_bytes - kPackedBytes >= per_row) {
+            const uint64_t row_begin = rows * task / tasks;
+            const uint64_t row_end   = rows * (task + 1) / tasks;
+            if (row_begin >= row_end) { return; }
+            const uint64_t task_rows = row_end - row_begin;
+            uint64_t capacity_rows = (uram_bytes - kPackedBytes) / per_row;
+            if (capacity_rows > kMaxVecRows) { capacity_rows = kMaxVecRows; }
+            const uint64_t tile_rows  = task_rows < capacity_rows ? task_rows : capacity_rows;
+            const uint64_t tile_bytes = tile_rows * row_bytes;
+            const uint64_t buf[3] = {
+                uram,
+                uram + tile_bytes,
+                uram + 2 * tile_bytes,
+            };
+            const uint64_t scalar_uram = uram + 3 * tile_bytes;
+            const uint64_t packed_uram = scalar_uram + tile_rows * 64;
+
+            long checksum = 0;
+            set_lsu_matrix<0>(checksum, 1, tile_bytes, tile_bytes, tile_bytes);
+            configure_vec_iterator<kVecV0Base>(0, 0, Constants::kVecBytes, (long) row_bytes);
+            configure_vec_iterator<kVecV1Base>(0, 0, 0, 64);
+            configure_vec_iterator<kVecV3Base>(0, 0, Constants::kVecBytes, (long) row_bytes);
+
+            uint64_t packed_first = row_begin;
+            uint64_t packed_count = task_rows < kPackedScalars ? task_rows : kPackedScalars;
+            load_matrix<0>(packed_count * sizeof(float), 1, kPackedBytes, 1, packed_uram,
+                           (uint64_t) (uintptr_t) (right + packed_first));
+            const uint64_t first_count = task_rows < tile_rows ? task_rows : tile_rows;
+            load_matrix<0>(first_count * row_bytes, 1, tile_bytes, 1, buf[0],
+                           (uint64_t) (uintptr_t) (left + row_begin * width));
+            dayan_wait_lsu();
+
+            const volatile uint32_t * packed = (const volatile uint32_t *) (uintptr_t) packed_uram;
+            uint32_t cur = 0;
+            for (uint64_t row = row_begin; row < row_end;) {
+                const uint64_t count = row_end - row < tile_rows ? row_end - row : tile_rows;
+                if (row + count > packed_first + packed_count) {
+                    // Drain any in-flight store before reloading packed_uram and reading it on CPU.
+                    dayan_wait_lsu();
+                    packed_first = row;
+                    packed_count = row_end - row < kPackedScalars ? row_end - row : kPackedScalars;
+                    load_matrix<0>(packed_count * sizeof(float), 1, kPackedBytes, 1, packed_uram,
+                                   (uint64_t) (uintptr_t) (right + packed_first));
+                    dayan_wait_lsu();
+                }
+                const uint32_t next = cur == 2 ? 0 : cur + 1;
+                const uint64_t next_row = row + count;
+                if (next_row < row_end) {
+                    const uint64_t next_count = row_end - next_row < tile_rows ? row_end - next_row : tile_rows;
+                    load_matrix<0>(next_count * row_bytes, 1, tile_bytes, 1, buf[next],
+                                   (uint64_t) (uintptr_t) (left + next_row * width));
+                }
+                const uint64_t base_idx = row - packed_first;
+                for (uint64_t r = 0; r < count; ++r) {
+                    *(volatile uint32_t *) (uintptr_t) (scalar_uram + r * 64) = packed[base_idx + r];
+                }
+                configure_vec_grid((long) (width / Constants::kVecLanes), (long) count);
+                constexpr long instructions = 4;
+                begin_vec_block(instructions);
+                __tx_vec_lsu_u2v<0, 0>((long) buf[cur]);
+                __tx_vec_lsu_u2v_broadcast32<1, 1>((long) scalar_uram);
+                Operation();
+                __tx_vec_lsu_v2u<0, 3>((long) buf[cur]);
+                start_vec_block(instructions);
+                dayan_wait_vec();
+                dayan_wait_lsu();
+                store_matrix<0>(count * row_bytes, 1, tile_bytes, 1, buf[cur],
+                                (uint64_t) (uintptr_t) (output + row * width));
+                cur = next;
+                row = next_row;
+            }
+            dayan_wait_lsu();
+            return;
+        }
+    }
     // Broadcast layout. Units never cross a row. The right operand is loaded
     // contiguously; the V1 iterator repeats it across the 64-lane grid steps:
     // a full right row advances by kVecBytes, a tiled right row (right row
