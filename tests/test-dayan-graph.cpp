@@ -2941,6 +2941,100 @@ static int run_sort_workers_case(ggml_backend_t dayan, ggml_backend_t cpu) {
     return 0;
 }
 
+// One activation row against an n x k weight: the decode shape.  Inputs are small multiples
+// of 1/32, so every partial sum is exact in FP32 and the result must equal the reference
+// whatever K step or column split the kernel uses; a dropped K tail, a wrong column range or
+// a misplaced weight row changes the sum.
+static int run_gemv_case(ggml_backend_t dayan, enum ggml_type type, int64_t n, int64_t k) {
+    constexpr int graph_size = 16;
+    ggml_init_params params = {
+        /* .mem_size   = */ ggml_tensor_overhead() * graph_size + ggml_graph_overhead_custom(graph_size, false),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return fail("cannot create the ggml context");
+    }
+    ggml_tensor * activation = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, 1);
+    ggml_tensor * weight     = ggml_new_tensor_2d(ctx.get(), type, k, n);
+    ggml_set_name(activation, "activation");
+    ggml_set_name(weight, "weight");
+    ggml_set_input(activation);
+    ggml_set_input(weight);
+    ggml_tensor * output = ggml_mul_mat(ctx.get(), weight, activation);
+    ggml_set_name(output, "gemv");
+    ggml_set_output(output);
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_build_forward_expand(graph, output);
+    if (!rewrite_graph(dayan, ctx.get(), graph)) {
+        return fail("DAYAN graph rewrite failed");
+    }
+    ggml_graph_clear(graph);
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), dayan));
+    if (!buffer) {
+        return fail("cannot allocate graph tensors");
+    }
+
+    std::vector<float>    activation_data((size_t) k);
+    std::vector<uint16_t> weight_data((size_t) (k * n));
+    std::vector<float>    weight_value(weight_data.size());
+    for (size_t i = 0; i < activation_data.size(); ++i) {
+        activation_data[i] = ((int) ((i * 7 + i / 61) % 19) - 9) / 32.0f;
+    }
+    for (int64_t col = 0; col < n; ++col) {
+        for (int64_t inner = 0; inner < k; ++inner) {
+            const size_t i  = (size_t) (col * k + inner);
+            weight_value[i] = ((int) ((col * 5 + inner * 3 + inner / 512 + col / 16) % 13) - 6) / 32.0f;
+            weight_data[i]  = encode_lowp(type, weight_value[i]);
+        }
+    }
+    ggml_backend_tensor_set(activation, activation_data.data(), 0, ggml_nbytes(activation));
+    ggml_backend_tensor_set(weight, weight_data.data(), 0, ggml_nbytes(weight));
+    if (ggml_backend_graph_compute(dayan, graph) != GGML_STATUS_SUCCESS) {
+        return fail("DAYAN one-row matrix multiplication failed");
+    }
+    std::vector<float> result((size_t) n);
+    ggml_backend_tensor_get(output, result.data(), 0, ggml_nbytes(output));
+
+    float   max_abs = 0.0f;
+    int64_t bad     = 0, first_bad = -1;
+    for (int64_t col = 0; col < n; ++col) {
+        double expected = 0.0;
+        for (int64_t inner = 0; inner < k; ++inner) {
+            expected += (double) weight_value[(size_t) (col * k + inner)] * activation_data[(size_t) inner];
+        }
+        const float error = std::abs(result[(size_t) col] - (float) expected);
+        max_abs           = std::max(max_abs, error);
+        if (!(error <= 1.0e-4f)) {
+            if (first_bad < 0) { first_bad = col; }
+            ++bad;
+        }
+    }
+    std::printf("gemv type=%s N=%lld K=%lld max_abs=%g bad=%lld first_bad=%lld %s\n", ggml_type_name(type),
+                (long long) n, (long long) k, max_abs, (long long) bad, (long long) first_bad, bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+}
+
+static int run_gemv_cases(ggml_backend_t dayan) {
+    // {n, k}: K multiples of 32 from 256 to 8192 take the one-row path (K 4128 and 8192 in
+    // two K steps); K 272 and 1000 stay on the threaded path.  N 1 and 3 leave cores of a
+    // cluster without columns; 1000 and 8960 end in a partial column tile.
+    static const int64_t shapes[][2] = {
+        { 16, 256 },   { 1000, 288 },  { 2048, 512 },  { 1000, 1024 }, { 8960, 1536 }, { 1024, 2048 }, { 520, 2048 },
+        { 1, 2048 },   { 3, 2048 },    { 1040, 4096 }, { 1000, 4128 }, { 1040, 8192 }, { 1000, 272 },  { 1000, 1000 },
+    };
+    int status = 0;
+    for (auto type : { GGML_TYPE_BF16, GGML_TYPE_F16 }) {
+        for (const auto & shape : shapes) {
+            status |= run_gemv_case(dayan, type, shape[0], shape[1]);
+        }
+    }
+    return status;
+}
+
 int main(int argc, char ** argv) {
     ggml_backend_load_all();
 
@@ -2954,6 +3048,9 @@ int main(int argc, char ** argv) {
         return fail("cannot initialize the CPU backend");
     }
 
+    if (argc == 2 && std::strcmp(argv[1], "gemv") == 0) {
+        return run_gemv_cases(dayan.get());
+    }
     if (argc == 2 && std::strcmp(argv[1], "attention-tiles") == 0) {
         return run_attention_tile_cases(dayan.get(), cpu.get());
     }
@@ -3030,7 +3127,7 @@ int main(int argc, char ** argv) {
                        run_empty_output_case(dayan.get(), GGML_TYPE_MXFP4) != 0 ? 1 : 0;
     }
     if (argc != 1) {
-        return fail("usage: test-dayan-graph [attention-tiles|workers|rope|ssm-conv|ssm-split|concat|gated-output|copy|get-rows|embedding-norm|norm|memory|empty]");
+        return fail("usage: test-dayan-graph [gemv|attention-tiles|workers|rope|ssm-conv|ssm-split|concat|gated-output|copy|get-rows|embedding-norm|norm|memory|empty]");
     }
 
     if (run_norm_cached_cases(dayan.get()) != 0 ||

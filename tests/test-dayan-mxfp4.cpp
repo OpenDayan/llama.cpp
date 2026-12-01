@@ -27,6 +27,12 @@ static std::vector<float> decode(const std::vector<uint8_t> & bytes) {
     return result;
 }
 
+// tx.vec.cvt.mxfp4.bf16 rounds to the nearest FP4 value.  What it does with a value that
+// lies exactly between two of them is not in the instruction's specification, so
+// probe_tie_rule() reads it from the device once: 0 = the even code, 1 = toward zero,
+// 2 = away from zero.
+static int mxfp4_tie_rule = 0;
+
 static std::vector<uint8_t> quantize(const std::vector<float> & input) {
     static const float values[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
     std::vector<uint8_t> result(input.size() / 32 * 17, 0);
@@ -49,7 +55,12 @@ static std::vector<uint8_t> quantize(const std::vector<float> & input) {
             const float magnitude = std::ldexp(std::fabs(ggml_bf16_to_fp32({bits[i]})), -exponent);
             int code = exp == 255 ? 7 : 0;
             if (exp > 0 && exp < 255) {
-                while (code < 7 && magnitude >= values[code + 1]) { ++code; }
+                while (code < 7) {
+                    const float middle = (values[code] + values[code + 1]) / 2;
+                    if (magnitude < middle) { break; }
+                    if (magnitude == middle && (mxfp4_tie_rule == 1 || (mxfp4_tie_rule == 0 && (code & 1) == 0))) { break; }
+                    ++code;
+                }
             }
             code |= (bits[i] >> 12) & 8;
             result[b * 17 + 1 + i % 16] |= code << (i / 16 * 4);
@@ -139,6 +150,41 @@ static std::vector<uint8_t> get_bytes(ggml_tensor * tensor) {
     std::vector<uint8_t> result(ggml_nbytes(tensor));
     ggml_backend_tensor_get(tensor, result.data(), 0, result.size());
     return result;
+}
+
+static void probe_tie_rule(ggml_backend_t backend) {
+    constexpr int cols = 160;
+    auto ctx = context();
+    auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, cols, 1);
+    auto * output = ggml_cast(ctx.get(), input, GGML_TYPE_MXFP4);
+    auto * graph = ggml_new_graph_custom(ctx.get(), 128, false);
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    require(buffer != nullptr, "allocate tie probe");
+    // 6 fixes the block's scale at 2^0.  Elements 1..3 lie between an odd code and the even
+    // one above it, elements 4..7 between an even code and the odd one above it.
+    std::vector<float> data(cols, 0.0f);
+    const float probe[8] = {6.0f, 0.75f, 1.75f, 3.5f, 0.25f, 1.25f, 2.5f, 5.0f};
+    std::copy(probe, probe + 8, data.begin());
+    ggml_backend_tensor_set(input, data.data(), 0, data.size() * 4);
+    require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "tie probe execution");
+    const auto actual = get_bytes(output);
+    int code[8];
+    for (int i = 0; i < 8; ++i) { code[i] = actual[1 + i] & 15; }
+    const bool header = actual[0] == 127 && code[0] == 7;
+    const bool odd_down = code[1] == 1 && code[2] == 3 && code[3] == 5;
+    const bool odd_up = code[1] == 2 && code[2] == 4 && code[3] == 6;
+    const bool even_down = code[4] == 0 && code[5] == 2 && code[6] == 4 && code[7] == 6;
+    const bool even_up = code[4] == 1 && code[5] == 3 && code[6] == 5 && code[7] == 7;
+    if (header && odd_up && even_down) { mxfp4_tie_rule = 0; }
+    else if (header && odd_down && even_down) { mxfp4_tie_rule = 1; }
+    else if (header && odd_up && even_up) { mxfp4_tie_rule = 2; }
+    else {
+        std::fprintf(stderr, "tie probe scale=%d codes=%d %d %d %d %d %d %d %d\n", actual[0], code[0], code[1], code[2], code[3],
+                     code[4], code[5], code[6], code[7]);
+        require(false, "MXFP4 tie probe");
+    }
+    std::printf("MXFP4 tie rule=%s\n", mxfp4_tie_rule == 0 ? "even" : mxfp4_tie_rule == 1 ? "toward-zero" : "away-from-zero");
 }
 
 static void conversion_test(ggml_backend_t backend, ggml_type type, int rows, int cols) {
@@ -415,6 +461,7 @@ int main(int argc, char ** argv) {
     ggml_backend_load_all();
     ggml_backend_ptr backend(ggml_backend_init_by_name("DAYAN", nullptr));
     require(backend != nullptr, "initialize backend");
+    probe_tie_rule(backend.get());
     if (argc > 1 && std::strcmp(argv[1], "--decode-matmul") == 0) {
         matmul_test(backend.get(), 1, 2048, 512, false);
         matmul_test(backend.get(), 1, 6144, 1024, false);

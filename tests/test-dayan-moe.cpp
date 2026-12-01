@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 using ggml_backend_graph_rewrite_t = bool (*)(ggml_backend_t, ggml_context *, ggml_cgraph *);
@@ -13,7 +14,10 @@ static constexpr int64_t kEmbedding   = 64;
 static constexpr int64_t kHidden      = 32;
 static constexpr int64_t kExperts     = 512;
 static constexpr int64_t kExpertsUsed = 4;
-static constexpr int64_t kTokens      = 2;
+// Set from argv[1].  Above kEmbedding the one-hot inputs repeat, so every expert set is
+// selected by several tokens: the scalar get_rows and the row-scalar multiply then run
+// over many (expert, token) groups instead of eight.
+static int64_t kTokens = 2;
 static constexpr int     kGraphSize   = 128;
 
 struct moe_graph {
@@ -157,7 +161,7 @@ static std::vector<ggml_bf16_t> make_expert_weight(int64_t input, int64_t output
 static bool initialize_graph(const moe_graph & graph) {
     std::vector<float> input((size_t) kEmbedding * kTokens, 0.0f);
     for (int64_t token = 0; token < kTokens; ++token) {
-        input[(size_t) token * kEmbedding + token] = 1.0f;
+        input[(size_t) token * kEmbedding + token % kEmbedding] = 1.0f;
     }
     const std::vector<ggml_bf16_t> router = make_router_weight();
     const std::vector<ggml_bf16_t> gate   = make_expert_weight(kEmbedding, kHidden, 1);
@@ -287,7 +291,13 @@ static int run_case(ggml_backend_t dayan, ggml_backend_t cpu, bool full_sort) {
     return 0;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc > 1) {
+        kTokens = std::atoll(argv[1]);
+        if (kTokens < 1 || kTokens > 4096) {
+            return fail("usage: test-dayan-moe [tokens 1..4096]");
+        }
+    }
     ggml_backend_load_all();
     ggml_backend_ptr dayan(ggml_backend_init_by_name("DAYAN", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
