@@ -555,8 +555,16 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
         }
     }
     matrix.m *= group2 * group3;
-    if constexpr (Inference && Cores == 1 && Products == 1 && !HasEpilogue &&
+    if constexpr (Inference && Products == 1 && !HasEpilogue &&
                   OutputBytes == sizeof(float) && InputLoader == nullptr) {
+        // One activation row: nothing is worth sharing between cores.  With four cores each
+        // core loads the row itself and owns the same contiguous column range as the threaded
+        // inference path (split_n), so no Shared Resource is used and the cluster phases stay
+        // as they are.  Every core takes this branch or none: the test uses only the config
+        // and the URAM size.
+        const uint64_t fast_begin = Cores == 4 ? matrix.n * (uint64_t) lane / Cores : 0;
+        const uint64_t fast_end = Cores == 4 ? matrix.n * ((uint64_t) lane + 1U) / Cores : matrix.n;
+        const uint64_t fast_n = fast_end - fast_begin;
         if (matrix.m == 1 && ne2 == 1 && ne3 == 1 &&
             matrix.k >= 256 && matrix.k <= 8192 && (matrix.k & 31) == 0 &&
             (config->bt_stride & 63) == 0) {
@@ -585,12 +593,17 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
                 }
                 slice_n >>= 1;
             }
+            if (uram_base && slice_n >= 16 && fast_n == 0) {
+                return 0;
+            }
             if (uram_base && slice_n >= 16) {
+                const uint16_t * const fast_bt = (const uint16_t *) ((const char *) bt0 + fast_begin * config->bt_stride);
+                float * const fast_output = (float *) output + fast_begin;
                 const uint64_t b_buf[2] = {uram, uram + b_bytes};
                 const uint64_t c_buf[2] = {b_buf[1] + b_bytes, b_buf[1] + b_bytes + c_bytes};
                 const uint64_t a_buf = c_buf[1] + c_bytes;
                 const uint64_t c_stride = c_bytes;
-                const uint64_t n_tiles = (matrix.n + (uint64_t) slice_n - 1U) / (uint64_t) slice_n;
+                const uint64_t n_tiles = (fast_n + (uint64_t) slice_n - 1U) / (uint64_t) slice_n;
                 const int kt = (int) ((matrix.k + (uint64_t) tile_k - 1U) / (uint64_t) tile_k);
                 const uint64_t total_steps = n_tiles * (uint64_t) kt;
 
@@ -598,11 +611,11 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
                 set_lsu_matrix<0>(checksum, 1, a_bytes, a_bytes, a_bytes);
                 load_matrix<0>(a_bytes, 1, a_bytes, 1, a_buf, (uintptr_t) a);
 
-                const int first_cols = extent((int64_t) matrix.n, slice_n);
+                const int first_cols = extent((int64_t) fast_n, slice_n);
                 const int first_inner = extent((int64_t) matrix.k, tile_k);
                 set_lsu_matrix<0>(checksum, first_cols, (uint64_t) first_inner * sizeof(uint16_t),
                                   config->bt_stride, b_stride);
-                __tx_lsu_dma_d2u<0>((long) b_buf[0], (long) (uintptr_t) bt0);
+                __tx_lsu_dma_d2u<0>((long) b_buf[0], (long) (uintptr_t) fast_bt);
 
                 __tx_mat_tcsr_write<MAT_ASTRIDE>((uint64_t) tile_k * sizeof(uint16_t));
                 __tx_mat_tcsr_write<MAT_BSTRIDE>(b_stride);
@@ -625,7 +638,7 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
                     const int cur = (int) (idx & 1U);
                     const int c_slot = (int) (n_tile & 1U);
                     const uint64_t col = n_tile * (uint64_t) slice_n;
-                    const int cols = extent((int64_t) matrix.n - (int64_t) col, slice_n);
+                    const int cols = extent((int64_t) fast_n - (int64_t) col, slice_n);
                     const int inner = extent((int64_t) matrix.k - (int64_t) k_step * tile_k, tile_k);
 
                     uint64_t next_n_tile = n_tile;
@@ -648,9 +661,9 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
 
                     if (idx + 1U < total_steps) {
                         const uint64_t next_col = next_n_tile * (uint64_t) slice_n;
-                        const int next_cols = extent((int64_t) matrix.n - (int64_t) next_col, slice_n);
+                        const int next_cols = extent((int64_t) fast_n - (int64_t) next_col, slice_n);
                         const int next_inner = extent((int64_t) matrix.k - (int64_t) next_k_step * tile_k, tile_k);
-                        const uint64_t b_src = (uintptr_t) bt0 + next_col * config->bt_stride +
+                        const uint64_t b_src = (uintptr_t) fast_bt + next_col * config->bt_stride +
                                                (uint64_t) next_k_step * (uint64_t) tile_k * sizeof(uint16_t);
                         set_lsu_matrix<0>(checksum, next_cols, (uint64_t) next_inner * sizeof(uint16_t),
                                           config->bt_stride, b_stride);
@@ -660,7 +673,7 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
                     if (has_store) {
                         set_lsu_matrix<0>(checksum, 1, c_stride, c_stride, config->output_stride);
                         store_matrix<0>((uint64_t) store_cols * sizeof(float), 1, c_stride, 1,
-                                        store_c, (uintptr_t) output + store_col * sizeof(float));
+                                        store_c, (uintptr_t) fast_output + store_col * sizeof(float));
                         has_store = false;
                     }
 
@@ -680,7 +693,7 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
                 if (has_store) {
                     set_lsu_matrix<0>(checksum, 1, c_stride, c_stride, config->output_stride);
                     store_matrix<0>((uint64_t) store_cols * sizeof(float), 1, c_stride, 1,
-                                    store_c, (uintptr_t) output + store_col * sizeof(float));
+                                    store_c, (uintptr_t) fast_output + store_col * sizeof(float));
                 }
                 dayan_wait_lsu();
                 return 0;
