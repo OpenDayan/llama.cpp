@@ -644,49 +644,88 @@ static inline void issue_chunk_identity(long output) {
     start_vec_block(instructions, instructions, instructions, instructions, instructions);
 }
 
-// Forward substitution of the unit lower-triangular system, one identity row (right-hand
-// side) per outer iteration and one elimination step per inner iteration:
-// x -= x[step] * KK[step].  Row j starts as e_j, so x[step] is zero for every step below j
-// and those steps change nothing.  The VEC loop is rectangular, so the rows are taken in
-// groups of kInverseGroupRows and each group starts at its first row's step: 2481 inner
-// iterations for a full chunk instead of 4032, with the same result bit for bit.  Rows from
-// rows - 1 up have no step left and stay identity rows.
-constexpr long kInverseGroupRows = 16;
+// The chunk solve computes RHS * (I + N)^-1, where N (kChunkKK after the coefficient step) is
+// nonzero only right of the diagonal.  The 64 columns are taken in four blocks of
+// kSolveBlockTokens.  VEC does the forward substitution inside each block only; MAT carries
+// the result from block to block (solve_chunk_mat).
+//
+// Row r of block j starts as the identity row e_r and takes the elimination steps of its own
+// block, x -= x[step] * N[step].  Afterwards its own block's columns hold row r of
+// D_j = (I + N_jj)^-1, the columns of every later block l hold row r of -(D_j * N_jl), and
+// the columns of earlier blocks stay zero.  Call the result S.
+//
+// The VEC loop is rectangular, so the rows of a block are taken in groups of
+// kInverseGroupRows and each group starts at its first row's step (earlier steps multiply by
+// a zero x[step] and change nothing).  A full chunk takes 768 inner iterations.  The last row
+// of a block has no step for its own block but still feeds the later blocks, so full blocks
+// run every step; the chunk's last block has no later block and stops one step earlier.
+// Rows from rows - 1 up stay identity rows, and steps at or above rows are never run: N rows
+// there are left over from an earlier chunk.
+constexpr long kInverseGroupRows = 8;
+// All full blocks in one VEC launch, with the block as the Dim3 context.  Set to false to
+// launch once per block (no Dim3 stride on the scalar iterator).
+constexpr bool kInverseBatchBlocks = true;
+
+static inline void issue_block_inverse(long output, long first_block, long blocks, long group, long rows, long steps) {
+    const long first = first_block * kSolveBlockTokens + group;
+    __tx_vec_tcsr_write<kVecDim0>(steps - 1);
+    __tx_vec_tcsr_write<kVecDim2>(rows - 1);
+    __tx_vec_tcsr_write<kVecDim3>(blocks - 1);
+    __tx_vec_tcsr_write<kVecS0Base>(first);
+    begin_vec_block(7);
+    __tx_vec_lsu_u2v<1, 1>(uram_address(output + first * kChunkStride));
+    __tx_vec_s_iter_gets<0, 0, 0, 0>();
+    __tx_vec_shuffle_broadcast_dyn<0, 16, 0>();
+    __tx_vec_lsu_u2v<0, 0>(uram_address(kChunkKK + first * kChunkStride));
+    __tx_vec_vv_fp32_mul<0, 0, 1, 0>();
+    __tx_vec_vv_fp32_sub<1, 16, 0, 0>();
+    __tx_vec_lsu_v2u<16, 1>(uram_address(output + first * kChunkStride));
+    start_vec_block(1, 1, 6, 6, 7);
+}
 
 static inline void issue_chunk_inverse(const GdnChunk & chunk, long output) {
     if (chunk.rows <= 1) {
         return;
     }
-    configure_vec_outer(kChunkTokens);
-    configure_vec_iterator<kVecS0Base>(1, 0, 0, 0);
-    configure_vec_iterator<kVecV0Base>(kChunkStride, 0, 0, 0);
-    configure_vec_iterator<kVecV1Base>(0, 0, kChunkStride, 0);
-    for (long first = 0; first + 1 < chunk.rows; first += kInverseGroupRows) {
-        const long steps = chunk.rows - 1 - first;
-        const long rows  = steps < kInverseGroupRows ? steps : kInverseGroupRows;
-        if (first != 0) {
-            // The next group reprograms the loop bounds; let the Hart go meanwhile.
+    configure_vec_outer(kInverseGroupRows);
+    configure_vec_iterator<kVecS0Base>(1, 0, 0, kSolveBlockTokens);
+    configure_vec_iterator<kVecV0Base>(kChunkStride, 0, 0, kSolveBlockTokens * kChunkStride);
+    configure_vec_iterator<kVecV1Base>(0, 0, kChunkStride, kSolveBlockTokens * kChunkStride);
+    const long full = chunk.rows / kSolveBlockTokens;
+    const long tail = chunk.rows % kSolveBlockTokens;
+    bool issued = false;
+    const auto launch = [&](long first_block, long blocks, long group, long rows, long steps) {
+        if (issued) {
+            // The next launch reprograms the loop bounds; let the Hart go meanwhile.
             dayan_wait_vec();
         }
-        __tx_vec_tcsr_write<kVecDim2>(rows - 1);
-        __tx_vec_tcsr_write<kVecDim0>(steps - 1);
-        __tx_vec_tcsr_write<kVecS0Base>(first);
-        begin_vec_block(7);
-        __tx_vec_lsu_u2v<1, 1>(uram_address(output + first * kChunkStride));
-        __tx_vec_s_iter_gets<0, 0, 0, 0>();
-        __tx_vec_shuffle_broadcast_dyn<0, 16, 0>();
-        __tx_vec_lsu_u2v<0, 0>(uram_address(kChunkKK + first * kChunkStride));
-        __tx_vec_vv_fp32_mul<0, 0, 1, 0>();
-        __tx_vec_vv_fp32_sub<1, 16, 0, 0>();
-        __tx_vec_lsu_v2u<16, 1>(uram_address(output + first * kChunkStride));
-        start_vec_block(1, 1, 6, 6, 7);
+        issue_block_inverse(output, first_block, blocks, group, rows, steps);
+        issued = true;
+    };
+    for (long group = 0; group < kSolveBlockTokens; group += kInverseGroupRows) {
+        // A chunk of full blocks only ends in a full block; its last step changes no column
+        // that is read, and running it keeps the launch uniform.
+        if constexpr (kInverseBatchBlocks) {
+            if (full != 0) {
+                launch(0, full, group, kInverseGroupRows, kSolveBlockTokens - group);
+            }
+        } else {
+            for (long block = 0; block < full; ++block) {
+                launch(block, 1, group, kInverseGroupRows, kSolveBlockTokens - group);
+            }
+        }
+        const long steps = tail - 1 - group;
+        if (steps > 0) {
+            launch(full, 1, group, steps < kInverseGroupRows ? steps : kInverseGroupRows, steps);
+        }
     }
 }
 
 static inline void solve_chunk_mat(const GdnChunk & chunk, long & checksum) {
     const long inverse = chunk.prepared + kPreparedW;
+    const long rhs = chunk.prepared + kPreparedU;
 
-    // Invert with 64 VEC RHS rows, then apply it to 256 RHS rows with MAT.
+    // Build S with 64 VEC rows, then apply it to the 256 RHS rows with MAT.
     issue_chunk_identity(inverse);
     dayan_wait_vec();
     issue_chunk_inverse(chunk, inverse);
@@ -696,16 +735,24 @@ static inline void solve_chunk_mat(const GdnChunk & chunk, long & checksum) {
     dayan_wait_lsu();
 
     const long blocks = (chunk.rows + kSolveBlockTokens - 1) / kSolveBlockTokens;
-    // Write high columns first so later blocks do not read replaced RHS columns.
-    for (long block = blocks; block-- > 0;) {
+    // With Y_l = (RHS_l - sum_{j<l} Y_j * N_jl) * D_l and R_l the bracket, Y_j * N_jl equals
+    // -R_j * S_jl.  First R_l = RHS_l + sum_{j<l} R_j * S_jl, in ascending order: block l
+    // reads the columns the earlier blocks have just written, so each product is waited for.
+    for (long block = 1; block < blocks; ++block) {
         const long column = block * kSolveBlockTokens;
         const long columns = chunk.rows - column < kSolveBlockTokens ? chunk.rows - column : kSolveBlockTokens;
-        const long rhs = chunk.prepared + kPreparedU + column * sizeof(float);
-
-        configure_chunk_mat(2 * kHeadDim, columns, column + columns,
-                            kChunkStride, kChunkStride, kChunkStride);
-        __tx_mat_mm<0>(uram_address(rhs), uram_address(chunk.prepared + kPreparedU),
-                       uram_address(kChunkKQ + column * kChunkStride));
+        configure_chunk_mat(2 * kHeadDim, columns, column, kChunkStride, kChunkStride, kChunkStride);
+        __tx_mat_mma<0>(uram_address(rhs + column * sizeof(float)), uram_address(rhs),
+                        uram_address(kChunkKQ + column * kChunkStride));
+        dayan_wait_mat();
+    }
+    // Then Y_l = R_l * S_ll in place, each block on its own columns.
+    for (long block = 0; block < blocks; ++block) {
+        const long column = block * kSolveBlockTokens;
+        const long columns = chunk.rows - column < kSolveBlockTokens ? chunk.rows - column : kSolveBlockTokens;
+        configure_chunk_mat(2 * kHeadDim, columns, columns, kChunkStride, kChunkStride, kChunkStride);
+        __tx_mat_mm<0>(uram_address(rhs + column * sizeof(float)), uram_address(rhs + column * sizeof(float)),
+                       uram_address(kChunkKQ + column * kChunkStride + column * sizeof(float)));
     }
 }
 
@@ -806,8 +853,9 @@ static void prepare_chunks(void * opaque) {
         const auto input = DAYAN_RESOURCE_MASK(DAYAN_LOCAL_RESOURCE(generation & 1));
         const auto prepared = DAYAN_LOCAL_RESOURCE(2 + (generation & 1));
         gdn_check(dayan_resource_wait(DAYAN_RESOURCE_MASK(prepared), input, phases, 0));
-        // KQ beyond this chunk's rows x rows still holds the previous chunk's inverse
-        // (solve_chunk_mat copies it there), and the O += R * A product reads A rows up to the
+        // KQ beyond this chunk's rows x rows still holds the previous chunk's S (solve_chunk_mat
+        // copies it there; like the inverse it is zero left of the diagonal and identity from
+        // that chunk's last row on), and the O += R * A product reads A rows up to the
         // next multiple of 16 when rows is not one.  Rows at or above the previous chunk's row
         // count are untouched identity rows, zero in the lanes read, so only a chunk with fewer
         // rows than the previous one (e.g. 1-15 tokens after a full chunk) needs KQ cleared; the
