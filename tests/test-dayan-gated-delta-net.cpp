@@ -221,6 +221,17 @@ int main() {
         // A 25-token chunk after a full one, in every head.
         run_case(dayan.get(), cpu.get(), 16, 89, 1, false, 0x35d2cU) != 0 ||
         run_case(dayan.get(), cpu.get(), 4, 128, 1, false, 0x35d20U) != 0 ||
+        // Chunk sizes around the 16-token solve blocks: whole blocks only (32, 48), one short
+        // of a block (31, 63), a block plus one row (33), and a short chunk after a full one
+        // (80 = 64 + 16, 127 = 64 + 63).
+        run_case(dayan.get(), cpu.get(), 2, 31, 1, false, 0x35d30U) != 0 ||
+        run_case(dayan.get(), cpu.get(), 2, 32, 1, false, 0x35d31U) != 0 ||
+        run_case(dayan.get(), cpu.get(), 2, 33, 1, false, 0x35d32U) != 0 ||
+        run_case(dayan.get(), cpu.get(), 2, 48, 1, false, 0x35d33U) != 0 ||
+        run_case(dayan.get(), cpu.get(), 2, 63, 1, false, 0x35d34U) != 0 ||
+        run_case(dayan.get(), cpu.get(), 2, 80, 1, false, 0x35d35U) != 0 ||
+        run_case(dayan.get(), cpu.get(), 2, 127, 1, false, 0x35d36U) != 0 ||
+        run_case(dayan.get(), cpu.get(), 2, 256, 1, false, 0x35d37U, -0.02f, -0.001f) != 0 ||
         run_case(dayan.get(), cpu.get(), 16, 1024, 1, false, 0x35d21U, -0.02f, -0.001f) != 0 ||
         run_case(dayan.get(), cpu.get(), 1, 257, 1, false, 0x35d26U, -0.02f, -0.001f) != 0 ||
         run_case(dayan.get(), cpu.get(), 4, 129, 5, false, 0x35d27U, -0.02f, -0.001f, 2, 1) != 0 ||
