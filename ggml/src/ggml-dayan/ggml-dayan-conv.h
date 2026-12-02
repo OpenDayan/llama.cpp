@@ -249,28 +249,23 @@ static inline void run_ssm_conv(const DayanSSMConvConfig * config,
                 if (history == 0) {
                     continue;
                 }
-                const uint32_t old_rows = config->tokens < history ? history - config->tokens : 0;
-                const uint32_t qkv_rows = history - old_rows;
-                const uint32_t old_start = config->tokens < history ? config->tokens : 0;
-                if (old_rows != 0) {
-                    load_ssm_transposed(input_uram, staging_uram,
-                        input + ((uint64_t) sequence * config->channels + channel_base) * history + old_start,
-                        old_rows, channel_count, tile_elements, (uint64_t) history * sizeof(float));
-                    dayan_wait_lsu();
+                // The input area still holds the last `history` time steps, in rows
+                // [token_count, token_count + history): the old state or the qkv rows before this
+                // tile, then this tile's tokens.  The convolution only read it, so the new state is
+                // taken from there instead of being loaded from DDR again.  The transposition moves
+                // whole 16-row blocks: the rows past the last time step lie in the input area's
+                // padding and in the output area, never in the staging area being written, and they
+                // land in columns that are not stored.
+                const uint64_t state_rows = align_up(history, 16);
+                DAYAN_PARAMS_IF((uint64_t) token_count + state_rows >
+                                align_up((uint64_t) token_tile + history, 16) + token_tile) {
+                    DAYAN_PARAMS_ERROR();
                 }
-                if (qkv_rows != 0) {
-                    const float * state_source = qkv + ((uint64_t) sequence * config->tokens + config->tokens - qkv_rows) * config->channels + channel_base;
-                    long checksum = 0;
-                    set_lsu_matrix<0>(checksum, qkv_rows, row_stride, (uint64_t) config->channels * sizeof(float), row_stride);
-                    load_matrix<0>((uint64_t) channel_count * sizeof(float), qkv_rows, row_stride, qkv_rows,
-                                   input_uram + old_rows * row_stride, (uint64_t) state_source);
-                    dayan_wait_lsu();
-                }
-                const uint64_t state_stride = align_up(history, 16) * sizeof(float);
+                const uint64_t state_stride = state_rows * sizeof(float);
                 long checksum = 0;
-                set_lsu_matrix<0, true, 2>(checksum, align_up(history, 16), row_stride,
+                set_lsu_matrix<0, true, 2>(checksum, state_rows, row_stride,
                                             row_stride, state_stride);
-                __tx_lsu_dma_u2u<0>(staging_uram, input_uram);
+                __tx_lsu_dma_u2u<0>(staging_uram, input_uram + (uint64_t) token_count * row_stride);
                 dayan_wait_lsu();
                 set_lsu_matrix<0>(checksum, channel_count, state_stride, state_stride,
                                   history * sizeof(float));
