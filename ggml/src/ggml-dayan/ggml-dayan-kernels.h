@@ -260,6 +260,37 @@ struct DayanBinaryConfig {
     uint64_t right_nb[3];
 };
 
+// MoE weighted sum (mega only): output[token] = sum over the used experts, in order, of
+// values[token][expert] * weights[token][expert].  values holds width x used x tokens F32,
+// weights used x tokens, output width x tokens, all contiguous.
+struct DayanWeightedSumConfig {
+    uint32_t width;
+    uint32_t used;
+    uint32_t tokens;
+    uint32_t reserved;
+};
+
+enum : uint32_t {
+    kDayanWeightedSumMaxTileTokens = 256,
+};
+
+// Tokens per URAM tile.  The URAM holds the scalars of every token of the call (four bytes
+// each, loaded once), and per tile token two input buffers of used rows, two output buffers of
+// one row and one 64-byte scalar slot per input row.  Zero when not even one token fits; the
+// host then leaves the separate multiply and additions in place.
+static inline uint32_t dayan_weighted_sum_tile_tokens(uint64_t uram_bytes, uint32_t width, uint32_t used,
+                                                      uint64_t tokens) {
+    const uint64_t row_bytes    = (uint64_t) width * sizeof(float);
+    const uint64_t packed_bytes = (tokens * used * sizeof(float) + 63) & ~(uint64_t) 63;
+    const uint64_t per_token    = 2 * (uint64_t) used * row_bytes + 2 * row_bytes + (uint64_t) used * 64;
+    if (width == 0 || used == 0 || tokens == 0 || uram_bytes <= packed_bytes) {
+        return 0;
+    }
+    uint64_t tile = (uram_bytes - packed_bytes) / per_token;
+    if (tile > kDayanWeightedSumMaxTileTokens) { tile = kDayanWeightedSumMaxTileTokens; }
+    return (uint32_t) tile;
+}
+
 struct DayanReduceConfig {
     uint32_t width;
     uint32_t rows;

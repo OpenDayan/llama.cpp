@@ -81,6 +81,18 @@ MEGA_GRAPH_BEGIN(Qwen35DenseBf16Full, kDayanMegaQwen35DenseBf16Full, false, fals
 #include "full.inc"
 #include "dense-ffn.inc"
 MEGA_GRAPH_END()
+// Prefill MoE layers with the weighted sum in one step.  Tried before the two graphs below,
+// which keep the separate multiply and additions as the fallback.
+#define MEGA_MOE_SUM
+MEGA_GRAPH_BEGIN(Qwen35MoeLinearSum, kDayanMegaQwen35MoeLinearSum, true, true)
+#include "linear.inc"
+#include "moe-ffn.inc"
+MEGA_GRAPH_END()
+MEGA_GRAPH_BEGIN(Qwen35MoeFullSum, kDayanMegaQwen35MoeFullSum, true, false)
+#include "full.inc"
+#include "moe-ffn.inc"
+MEGA_GRAPH_END()
+#undef MEGA_MOE_SUM
 MEGA_GRAPH_BEGIN(Qwen35MoeLinear, kDayanMegaQwen35MoeLinear, true, true)
 #include "linear.inc"
 #include "moe-ffn.inc"

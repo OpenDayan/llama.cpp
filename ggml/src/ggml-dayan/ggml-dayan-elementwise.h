@@ -131,6 +131,100 @@ static inline void binary_preload_right(const DayanBinaryConfig * config, const 
     dayan_wait_lsu();
 }
 
+// MoE weighted sum: the row-scalar multiply and the chain of additions over the experts of a
+// token, in one pass.  A tile of tokens is loaded once (used rows per token), VEC multiplies
+// each row by its scalar and accumulates the rows in expert order, and only the sum goes back
+// to DDR.  Every element sees the same FP32 multiply and the same additions in the same order
+// as the separate multiply and additions, so the result is the same bit for bit.
+//
+// The scalars of all the tokens are loaded into URAM once, before the first tile.  Loading
+// them a part at a time and reloading that part between tiles gave wrong results on the board
+// from the first reload on (R29, R30), whatever address the reload read from.
+static inline void run_weighted_sum_f32(const DayanWeightedSumConfig * config, const float * values,
+                                        const float * weights, float * output) {
+    DAYAN_PARAMS_IF(config == nullptr || values == nullptr || weights == nullptr || output == nullptr ||
+                    config->width == 0 || config->width % Constants::kVecLanes != 0 || config->used == 0 ||
+                    config->used > 32 || config->tokens == 0 || !dayan_native_task_mode_valid()) {
+        DAYAN_PARAMS_ERROR();
+    }
+    const uint64_t uram  = (uint64_t) (uintptr_t) dayan_uram_base();
+    const uint32_t task  = dayan_task_id(DAYAN_TASK_X);
+    const uint32_t tasks = dayan_task_dim(DAYAN_TASK_X);
+    const uint64_t begin = (uint64_t) config->tokens * task / tasks;
+    const uint64_t end   = (uint64_t) config->tokens * (task + 1) / tasks;
+    if (begin >= end) {
+        return;
+    }
+    const uint64_t tile_tokens =
+        dayan_weighted_sum_tile_tokens(dayan_uram_size(), config->width, config->used, end - begin);
+    DAYAN_PARAMS_IF(uram == 0 || tile_tokens == 0) {
+        DAYAN_PARAMS_ERROR();
+    }
+    const uint64_t width     = config->width;
+    const uint64_t used      = config->used;
+    const uint64_t row_bytes = width * sizeof(float);
+    const uint64_t tile      = end - begin < tile_tokens ? end - begin : tile_tokens;
+    const uint64_t in_bytes  = tile * used * row_bytes;
+    const uint64_t out_bytes = tile * row_bytes;
+    const uint64_t in_buf[2]  = { uram, uram + in_bytes };
+    const uint64_t out_buf[2] = { uram + 2 * in_bytes, uram + 2 * in_bytes + out_bytes };
+    const uint64_t scalar_uram  = out_buf[1] + out_bytes;
+    const uint64_t packed_uram  = scalar_uram + tile * used * 64;
+    const uint64_t packed_bytes = (end - begin) * used * sizeof(float);
+
+    long checksum = 0;
+    set_lsu_matrix<0>(checksum, tile * used, row_bytes, row_bytes, row_bytes);
+    configure_vec_iterator<kVecV0Base>(0, 0, Constants::kVecBytes, (long) (used * row_bytes));
+    configure_vec_iterator<kVecV1Base>(0, 0, 0, (long) (used * 64));
+    configure_vec_iterator<kVecV2Base>(0, 0, 0, 0);
+    configure_vec_iterator<kVecV3Base>(0, 0, Constants::kVecBytes, (long) row_bytes);
+
+    load_matrix<0>(packed_bytes, 1, packed_bytes, 1, packed_uram,
+                   (uint64_t) (uintptr_t) (weights + begin * used));
+    load_matrix<0>(row_bytes, tile * used, row_bytes, tile * used, in_buf[0],
+                   (uint64_t) (uintptr_t) (values + begin * used * width));
+    dayan_wait_lsu();
+
+    const volatile uint32_t * packed = (const volatile uint32_t *) (uintptr_t) packed_uram;
+    const long instructions = 4 * (long) used;
+    for (uint64_t token = begin, generation = 0; token < end; ++generation) {
+        const uint64_t count      = end - token < tile ? end - token : tile;
+        const uint64_t cur        = generation & 1;
+        const uint64_t next_token = token + count;
+        if (next_token < end) {
+            // The other input buffer was last read by the previous tile's VEC block, which
+            // has been waited for.
+            const uint64_t next_count = end - next_token < tile ? end - next_token : tile;
+            load_matrix<0>(row_bytes, next_count * used, row_bytes, next_count * used, in_buf[cur ^ 1],
+                           (uint64_t) (uintptr_t) (values + next_token * used * width));
+        }
+        const uint64_t scalar_base = (token - begin) * used;
+        for (uint64_t row = 0; row < count * used; ++row) {
+            *(volatile uint32_t *) (uintptr_t) (scalar_uram + row * 64) = packed[scalar_base + row];
+        }
+        configure_vec_grid((long) (width / Constants::kVecLanes), (long) count);
+        begin_vec_block(instructions);
+        __tx_vec_lsu_u2v<0, 0>((long) in_buf[cur]);
+        __tx_vec_lsu_u2v_broadcast32<1, 1>((long) scalar_uram);
+        __tx_vec_vv_fp32_mul<0, 16, 0, 0>();
+        for (uint64_t expert = 1; expert < used; ++expert) {
+            __tx_vec_lsu_u2v<0, 0>((long) (in_buf[cur] + expert * row_bytes));
+            __tx_vec_lsu_u2v_broadcast32<1, 1>((long) (scalar_uram + expert * 64));
+            __tx_vec_vv_fp32_mul<1, 16, 0, 0>();
+            __tx_vec_vv_fp32_add<0, 16, 1, 0>();
+        }
+        __tx_vec_lsu_v2u<0, 3>((long) out_buf[cur]);
+        start_vec_block(instructions);
+        dayan_wait_vec();
+        // The next load and the previous tile's store are done before either slot is reused.
+        dayan_wait_lsu();
+        store_matrix<0>(row_bytes, count, row_bytes, count, out_buf[cur],
+                        (uint64_t) (uintptr_t) (output + token * width));
+        token = next_token;
+    }
+    dayan_wait_lsu();
+}
+
 template <BinaryOperation Operation>
 static void run_binary_f32(const DayanBinaryConfig * config,
                            const float *             left,

@@ -119,6 +119,7 @@ int softmax(const DayanSoftmaxConfig * config, const float * input, float * outp
 int sum_rows(const DayanReduceConfig * config, const float * input, float * output);
 int clamp(const DayanClampConfig * config, const float * input, float * output);
 int divide(const DayanBinaryConfig * config, const float * left, const float * right, float * output);
+int weighted_sum(const DayanWeightedSumConfig * config, const float * values, const float * weights, float * output);
 int noop();
 int ffn_decode(const DayanFfnConfig * config, const void * input, const void * input_scales,
                const void * gate, const void * gate_scales, const void * up, const void * up_scales,

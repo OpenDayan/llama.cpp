@@ -504,6 +504,55 @@ static bool ggml_backend_dayan_mega_add_bf16_quantized(ggml_backend_dayan_mega_p
 
 static bool ggml_backend_dayan_mega_add_noop(ggml_backend_dayan_mega_parameters *, int) { return true; }
 
+// weighted = values * weights, then output = ((view0 + view1) + ...) + view(used - 1) over the
+// experts of each token: one device step.  The weighted tensor and the intermediate sums are
+// not written, so none of them may be a graph output.  GGML_DAYAN_MOE_SUM=0 keeps the
+// separate steps (the next graph in the table).
+static bool ggml_backend_dayan_mega_add_weighted_sum(ggml_backend_dayan_mega_parameters * parameters,
+                                                    const ggml_backend_dayan_graph_slot & weighted_slot,
+                                                    const ggml_backend_dayan_graph_slot & sum_slot) {
+    const char * enabled = std::getenv("GGML_DAYAN_MOE_SUM");
+    if (enabled && std::strcmp(enabled, "0") == 0) { return false; }
+    const ggml_tensor * weighted = weighted_slot.nodes[0];
+    ggml_tensor * output = sum_slot.nodes[0];
+    if (!weighted || !output || weighted->op != GGML_OP_MUL || !weighted->src[0] || !weighted->src[1]) { return false; }
+    const ggml_tensor * values = weighted->src[0];
+    const ggml_tensor * weights = weighted->src[1];
+    if (!ggml_are_same_shape(weighted, values)) {
+        const ggml_tensor * swap = values;
+        values = weights;
+        weights = swap;
+    }
+    const int64_t width = weighted->ne[0];
+    const int64_t used = weighted->ne[1];
+    const int64_t tokens = weighted->ne[2];
+    if (weighted->type != GGML_TYPE_F32 || values->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 ||
+        output->type != GGML_TYPE_F32 || !ggml_are_same_shape(weighted, values) || weighted->ne[3] != 1 ||
+        !ggml_is_contiguous(weighted) || !ggml_is_contiguous(values) || !ggml_is_contiguous(weights) ||
+        !ggml_is_contiguous(output) || weights->ne[0] != 1 || weights->ne[1] != used || weights->ne[2] != tokens ||
+        weights->ne[3] != 1 || output->ne[0] != width || ggml_nelements(output) != width * tokens ||
+        width <= 0 || width % 64 != 0 || width > 65536 || used < 2 || used > 32 || tokens < 1 || tokens > 65536 ||
+        (weighted->flags & GGML_TENSOR_FLAG_OUTPUT)) { return false; }
+    const auto is_expert = [&](const ggml_tensor * view, int64_t expert) {
+        return view != nullptr && view->view_src == weighted && view->view_offs == (size_t) expert * weighted->nb[1] &&
+               view->type == GGML_TYPE_F32 && view->ne[0] == width && ggml_nelements(view) == width * tokens &&
+               view->nb[0] == sizeof(float) && view->nb[1] == weighted->nb[2];
+    };
+    const ggml_tensor * accumulator = output;
+    for (int64_t expert = used - 1; expert > 0; --expert) {
+        if (accumulator->op != GGML_OP_ADD || !accumulator->src[0] || !is_expert(accumulator->src[1], expert) ||
+            (accumulator != output && (accumulator->flags & GGML_TENSOR_FLAG_OUTPUT))) { return false; }
+        accumulator = accumulator->src[0];
+    }
+    if (!is_expert(accumulator, 0) || (accumulator->flags & GGML_TENSOR_FLAG_OUTPUT)) { return false; }
+    // The device holds the scalars of every token in URAM at once; a batch too long for that
+    // keeps the separate multiply and additions.
+    if (dayan_weighted_sum_tile_tokens(MATMUL_DAYAN_1C_URAM_BYTES, (uint32_t) width, (uint32_t) used,
+                                       (uint64_t) tokens) == 0) { return false; }
+    const DayanWeightedSumConfig config = { (uint32_t) width, (uint32_t) used, (uint32_t) tokens, 0 };
+    return parameters->add<mega::weighted_sum>(config, values, weights, output);
+}
+
 static bool ggml_backend_dayan_mega_add_ffn(ggml_backend_dayan_mega_parameters * parameters,
                                            const ggml_backend_dayan_graph_slot & gate_slot,
                                            const ggml_backend_dayan_graph_slot & down_slot,

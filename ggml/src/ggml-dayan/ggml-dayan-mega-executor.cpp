@@ -155,6 +155,11 @@ int multiply(const DayanBinaryConfig * config, const float * left, const float *
     return 0;
 }
 
+int weighted_sum(const DayanWeightedSumConfig * config, const float * values, const float * weights, float * output) {
+    ggml_dayan_matmul_detail::run_weighted_sum_f32(config, values, weights, output);
+    return 0;
+}
+
 int softplus(const DayanElementwiseConfig * config, const float * input, float * output) {
     ggml_dayan_matmul_detail::run_unary_f32<ggml_dayan_matmul_detail::softplus_tile>(config, input, output);
     return 0;

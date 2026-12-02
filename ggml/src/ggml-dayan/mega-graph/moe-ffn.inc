@@ -63,6 +63,24 @@ MEGA_STEP(experts, mul_mat_id_swiglu, matmul_id_mxfp4, 1, required,
           pack(matmul, at(experts).nodes[0], at(experts).nodes[1], at(experts).nodes[3], 2, ctx.workspace, ctx.workspace_bytes))
 MEGA_STEP(experts_down, mul_mat_id, matmul_id_mxfp4, 1, required,
           pack(matmul, at(experts_down).nodes[0], nullptr, at(experts_down).nodes[0], 0, ctx.workspace, ctx.workspace_bytes))
+#ifdef MEGA_MOE_SUM
+MEGA_STEP(weighted, elementwise_mul, weighted_sum, 1, required,
+          pack(weighted_sum, at(weighted), at(expert_add6)))
+MEGA_STEP(expert_add0, elementwise_add, noop, 0, required,
+          pack(noop, 0))
+MEGA_STEP(expert_add1, elementwise_add, noop, 0, required,
+          pack(noop, 0))
+MEGA_STEP(expert_add2, elementwise_add, noop, 0, required,
+          pack(noop, 0))
+MEGA_STEP(expert_add3, elementwise_add, noop, 0, required,
+          pack(noop, 0))
+MEGA_STEP(expert_add4, elementwise_add, noop, 0, required,
+          pack(noop, 0))
+MEGA_STEP(expert_add5, elementwise_add, noop, 0, required,
+          pack(noop, 0))
+MEGA_STEP(expert_add6, elementwise_add, noop, 0, required,
+          pack(noop, 0))
+#else
 MEGA_STEP(weighted, elementwise_mul, multiply, 1, required,
           pack(binary, at(weighted)))
 MEGA_STEP(expert_add0, elementwise_add, add, 1, required,
@@ -79,6 +97,7 @@ MEGA_STEP(expert_add5, elementwise_add, add, 1, required,
           pack(binary, at(expert_add5)))
 MEGA_STEP(expert_add6, elementwise_add, add, 1, required,
           pack(binary, at(expert_add6)))
+#endif
 #endif
 MEGA_STEP(shared_copy, copy, copy, 1, required,
           pack(copy, at(shared_copy)))
