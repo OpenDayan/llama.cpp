@@ -549,6 +549,35 @@ static bool ggml_backend_dayan_mega_add_weighted_sum(ggml_backend_dayan_mega_par
     // keeps the separate multiply and additions.
     if (dayan_weighted_sum_tile_tokens(MATMUL_DAYAN_1C_URAM_BYTES, (uint32_t) width, (uint32_t) used,
                                        (uint64_t) tokens) == 0) { return false; }
+    // The graph allocator gives a tensor's memory to later tensors once its last consumer is
+    // allocated.  In the graph the multiply is the last consumer of the weights and the
+    // additions come after it, so the sum can share memory with the weights, and through
+    // in-place reuse with the values.  The device stores each tile's sums while later tiles
+    // are still to be read:
+    //   weights  all the scalars are loaded before the first store, so sharing is harmless;
+    //            reading them again between tiles is not.
+    //   values   a tile is stored after the tile behind it has been loaded, so the sum may
+    //            start at or before the values or lie clear of them, but not start inside.
+    const auto first_byte = [](const ggml_tensor * tensor) { return (uint64_t) (uintptr_t) tensor->data; };
+    const uint64_t out_begin = first_byte(output), out_end = out_begin + ggml_nbytes(output);
+    const uint64_t val_begin = first_byte(values), val_end = val_begin + ggml_nbytes(values);
+    const uint64_t wgt_begin = first_byte(weights), wgt_end = wgt_begin + ggml_nbytes(weights);
+    const bool over_values  = output->buffer == values->buffer && out_begin < val_end && val_begin < out_end;
+    const bool over_weights = output->buffer == weights->buffer && out_begin < wgt_end && wgt_begin < out_end;
+    const bool unsafe       = over_values && out_begin > val_begin;
+    // GGML_DAYAN_MOE_SUM_TRACE=1 prints where the three tensors are, one line per fused step.
+    static const bool trace = std::getenv("GGML_DAYAN_MOE_SUM_TRACE") != nullptr;
+    if (trace) {
+        std::fprintf(stderr,
+                     "dayan-moe-sum-trace tokens=%lld used=%lld width=%lld same_buffer(values,weights)=%d,%d "
+                     "overlap(values,weights)=%d,%d output-values=%lld output-weights=%lld "
+                     "bytes(values,weights,output)=%zu,%zu,%zu fused=%d\n",
+                     (long long) tokens, (long long) used, (long long) width, output->buffer == values->buffer ? 1 : 0,
+                     output->buffer == weights->buffer ? 1 : 0, over_values ? 1 : 0, over_weights ? 1 : 0,
+                     (long long) (out_begin - val_begin), (long long) (out_begin - wgt_begin), ggml_nbytes(values),
+                     ggml_nbytes(weights), ggml_nbytes(output), unsafe ? 0 : 1);
+    }
+    if (unsafe) { return false; }
     const DayanWeightedSumConfig config = { (uint32_t) width, (uint32_t) used, (uint32_t) tokens, 0 };
     return parameters->add<mega::weighted_sum>(config, values, weights, output);
 }

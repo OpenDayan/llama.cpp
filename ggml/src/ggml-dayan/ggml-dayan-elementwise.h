@@ -137,9 +137,10 @@ static inline void binary_preload_right(const DayanBinaryConfig * config, const 
 // to DDR.  Every element sees the same FP32 multiply and the same additions in the same order
 // as the separate multiply and additions, so the result is the same bit for bit.
 //
-// The scalars of all the tokens are loaded into URAM once, before the first tile.  Loading
-// them a part at a time and reloading that part between tiles gave wrong results on the board
-// from the first reload on (R29, R30), whatever address the reload read from.
+// The scalars of all the tokens are loaded into URAM once, before the first store.  The graph
+// allocator places the sum on the memory of the weights (see the host's
+// ggml_backend_dayan_mega_add_weighted_sum), so the first tile's store overwrites them in DDR
+// and nothing may read them from there afterwards.
 static inline void run_weighted_sum_f32(const DayanWeightedSumConfig * config, const float * values,
                                         const float * weights, float * output) {
     DAYAN_PARAMS_IF(config == nullptr || values == nullptr || weights == nullptr || output == nullptr ||
