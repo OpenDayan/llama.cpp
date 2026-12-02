@@ -237,16 +237,41 @@ static void conversion_test(ggml_backend_t backend, ggml_type type, int rows, in
     std::printf("MXFP4 VEC %s %dx%d PASS\n", ggml_type_name(type), rows, cols);
 }
 
-static std::vector<float> matmul(const std::vector<float> & a, const std::vector<float> & b, int m, int n, int k) {
+// With @exact, also the sums in double; with @scale, the sum of the products' magnitudes,
+// which is what the rounding error of an FP32 accumulation is proportional to.
+static std::vector<float> matmul(const std::vector<float> & a, const std::vector<float> & b, int m, int n, int k,
+                                 std::vector<double> * exact = nullptr, std::vector<double> * scale = nullptr) {
     std::vector<float> result(m * n);
+    if (exact) { exact->resize(m * n); }
+    if (scale) { scale->resize(m * n); }
     for (int r = 0; r < m; ++r) {
         for (int c = 0; c < n; ++c) {
-            double sum = 0;
-            for (int i = 0; i < k; ++i) { sum += (double) a[r * k + i] * b[c * k + i]; }
+            double sum = 0, magnitude = 0;
+            for (int i = 0; i < k; ++i) {
+                const double product = (double) a[r * k + i] * b[c * k + i];
+                sum += product;
+                magnitude += std::fabs(product);
+            }
             result[r * n + c] = sum;
+            if (exact) { (*exact)[r * n + c] = sum; }
+            if (scale) { (*scale)[r * n + c] = magnitude; }
         }
     }
     return result;
+}
+
+// MAT accumulates in FP32, so a product sum differs from the exact one by a few parts in ten
+// million of the sum of the products' magnitudes (the F32 cases measure about 2e-7 relative
+// L2).  Rounded to BF16 or F16, a sum that lies that close to the middle of two representable
+// values lands on either of them, and one such element among tens of thousands is already a
+// relative L2 above 1e-5.  So a rounded output is compared element by element instead: it has
+// to be a value that rounding the exact sum, moved by at most this fraction of the magnitude
+// sum either way, can give.
+static constexpr double rounded_matmul_tolerance = 4e-6;
+
+static float round_output(double value, ggml_type type) {
+    return type == GGML_TYPE_BF16 ? ggml_bf16_to_fp32(ggml_fp32_to_bf16((float) value)) :
+                                    ggml_fp16_to_fp32(ggml_fp32_to_fp16((float) value));
 }
 
 static void matmul_test(ggml_backend_t backend, int m, int n, int k, bool ffn,
@@ -303,7 +328,9 @@ static void matmul_test(ggml_backend_t backend, int m, int n, int k, bool ffn,
         if (ffn) { ggml_backend_tensor_set(up_weight, ups.data(), 0, ups.size()); }
         const auto data = values(m * k, 31 + repeat);
         ggml_backend_tensor_set(a, data.data(), 0, data.size() * 4);
-        auto reference = matmul(unpack(encode(data)), unpack(weights), m, n, k);
+        const bool rounded = !ffn && activation == 0 && (output_type == GGML_TYPE_BF16 || output_type == GGML_TYPE_F16);
+        std::vector<double> exact, scale;
+        auto reference = matmul(unpack(encode(data)), unpack(weights), m, n, k, rounded ? &exact : nullptr, rounded ? &scale : nullptr);
         if (ffn) {
             const auto u = matmul(unpack(encode(data)), unpack(ups), m, n, k);
             for (size_t i = 0; i < reference.size(); ++i) {
@@ -335,7 +362,28 @@ static void matmul_test(ggml_backend_t backend, int m, int n, int k, bool ffn,
             require(std::isfinite(actual[i]), "finite output");
             error += std::pow(actual[i] - reference[i], 2); norm += std::pow(reference[i], 2);
         }
+        size_t adjacent = 0, outside = 0;
+        if (rounded) {
+            for (size_t i = 0; i < actual.size(); ++i) {
+                const double slack = rounded_matmul_tolerance * scale[i];
+                const float low = round_output(exact[i] - slack, output_type), high = round_output(exact[i] + slack, output_type);
+                if (actual[i] != reference[i]) { ++adjacent; }
+                if (actual[i] < std::min(low, high) || actual[i] > std::max(low, high)) {
+                    if (outside < 16) {
+                        std::fprintf(stderr, "  row=%zu col=%zu exact=%.9g allowed=[%g, %g] actual=%g\n", i / n, i % n, exact[i],
+                                     std::min(low, high), std::max(low, high), actual[i]);
+                    }
+                    ++outside;
+                }
+            }
+        }
         std::printf("MXFP4 %s %s -> %s %dx%dx%d repeat=%d relative L2=%g\n", ffn ? (activation == 3 ? "GeGLU" : "SwiGLU") : activation == 1 ? "SiLU" : "MatMul", ggml_type_name(weight_type), ggml_type_name(output_type), m, n, k, repeat, std::sqrt(error / norm));
+        if (rounded) {
+            std::printf("MXFP4 rounded output: %zu of %zu elements on the neighbouring value, %zu outside the rounding interval\n",
+                        adjacent, actual.size(), outside);
+            require(outside == 0, "matmul rounded reference");
+            continue;
+        }
         if (error > norm * (ffn || activation ? 0.0001 : 1e-10)) {
             int printed = 0;
             for (size_t i = 0; i < actual.size() && printed < 16; ++i) {
