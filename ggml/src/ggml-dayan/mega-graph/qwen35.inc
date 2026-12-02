@@ -101,3 +101,14 @@ MEGA_GRAPH_BEGIN(Qwen35MoeFull, kDayanMegaQwen35MoeFull, true, false)
 #include "full.inc"
 #include "moe-ffn.inc"
 MEGA_GRAPH_END()
+
+// Qwen2 layers (BF16, single core).  Decode tries the fused FFN first; prefill, and decode with
+// GGML_DAYAN_FUSED_FFN=0, take the second graph.  GGML_DAYAN_QWEN2_MEGA=0 disables both.
+#define MEGA_FFN_FUSED
+MEGA_GRAPH_BEGIN(Qwen2DenseBf16Ffn, kDayanMegaQwen2DenseBf16Ffn, false, false)
+#include "qwen2.inc"
+MEGA_GRAPH_END()
+#undef MEGA_FFN_FUSED
+MEGA_GRAPH_BEGIN(Qwen2DenseBf16, kDayanMegaQwen2DenseBf16, false, false)
+#include "qwen2.inc"
+MEGA_GRAPH_END()

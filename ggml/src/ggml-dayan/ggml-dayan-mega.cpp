@@ -1228,6 +1228,9 @@ struct ggml_backend_dayan_mega_context {
     std::vector<size_t> indices;
     npu_buffer_t * workspace = nullptr;
     uint64_t workspace_bytes = 0;
+    // The first slot is a norm that still carries the previous layer's residual add: the
+    // previous layer did not run in mega, so nothing has done that add yet.
+    bool residual_pending = false;
 
     bool missing(unsigned step) const { return indices[step] == SIZE_MAX; }
 };
@@ -1277,11 +1280,17 @@ static const ggml_backend_dayan_mega_graph ggml_backend_dayan_mega_graphs[] = {
 #undef MEGA_GRAPH_END
 };
 
+static bool ggml_backend_dayan_mega_is_qwen2(uint16_t id) {
+    return id == kDayanMegaQwen2DenseBf16Ffn || id == kDayanMegaQwen2DenseBf16;
+}
+
 static bool ggml_backend_dayan_mega_match(const ggml_backend_dayan_mega_graph & graph,
-                                         ggml_backend_dayan_mega_context & ctx, size_t begin, size_t * end) {
+                                         ggml_backend_dayan_mega_context & ctx, size_t begin, size_t * end,
+                                         size_t * failed = nullptr) {
     ctx.indices.assign(graph.step_count, SIZE_MAX);
     size_t cursor = begin;
     for (size_t index = 0; index < graph.step_count; ++index) {
+        if (failed != nullptr) { *failed = index; }
         const auto & step = graph.steps[index];
         const bool reuse = step.mode == ggml_backend_dayan_mega_slot_mode::reuse;
         if (reuse && cursor == begin) {
@@ -1360,15 +1369,39 @@ static bool ggml_backend_dayan_mega_workspace(const ggml_backend_dayan_mega_runt
 ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
     const ggml_backend_dayan_mega_runtime & runtime,
     const std::vector<ggml_backend_dayan_graph_slot> & slots,
-    size_t begin) {
+    size_t begin,
+    bool after_mega) {
     if (!runtime.enabled || runtime.resolve == nullptr || runtime.launch == nullptr) {
         return { 0, begin, false };
     }
+    const char * qwen2_env = std::getenv("GGML_DAYAN_QWEN2_MEGA");
+    const bool qwen2_enabled = runtime.single_core && (qwen2_env == nullptr || std::strcmp(qwen2_env, "0") != 0);
+    const bool debug = std::getenv("GGML_DAYAN_MEGA_DEBUG") != nullptr;
     for (const auto & graph : ggml_backend_dayan_mega_graphs) {
+        const bool qwen2 = ggml_backend_dayan_mega_is_qwen2(graph.id);
+        if (qwen2 && !qwen2_enabled) {
+            continue;
+        }
         ggml_backend_dayan_mega_context ctx = { slots, {} };
+        ctx.residual_pending = !after_mega && begin < slots.size() &&
+                               slots[begin].kind == ggml_backend_dayan_slot_kind::norm_pipeline &&
+                               slots[begin].nodes[0] != nullptr;
         size_t end = begin;
-        if (!ggml_backend_dayan_mega_match(graph, ctx, begin, &end) ||
-            !ggml_backend_dayan_mega_workspace(runtime, graph, ctx)) {
+        size_t failed = 0;
+        if (!ggml_backend_dayan_mega_match(graph, ctx, begin, &end, &failed)) {
+            // Say where a Qwen2 layer stopped matching once it got past the first projection.
+            if (debug && qwen2 && failed >= 3) {
+                size_t position = begin;
+                for (size_t index = 0; index < failed; ++index) {
+                    if (ctx.indices[index] != SIZE_MAX) { position = ctx.indices[index] + 1; }
+                }
+                fprintf(stderr, "dayan-mega-debug: graph %u from slot %zu: step %zu wants kind %d, slot %zu has kind %d\n",
+                        (unsigned) graph.id, begin, failed, (int) graph.steps[failed].kind, position,
+                        position < slots.size() ? (int) slots[position].kind : -1);
+            }
+            continue;
+        }
+        if (!ggml_backend_dayan_mega_workspace(runtime, graph, ctx)) {
             continue;
         }
         ggml_backend_dayan_mega_parameters parameters(runtime, graph.id, graph.parameter_count);
@@ -1378,11 +1411,31 @@ ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
             const uint16_t first = parameters.next();
             if (!step.pack(&parameters, ctx) || parameters.next() - first != step.argument_count) {
                 packed = false;
+                if (debug && qwen2) {
+                    const size_t position = ctx.indices[index];
+                    const ggml_tensor * node = position != SIZE_MAX ? slots[position].nodes[0] : nullptr;
+                    fprintf(stderr, "dayan-mega-debug: graph %u from slot %zu: step %zu did not pack (slot %zu kind %d node %s type %s)\n",
+                            (unsigned) graph.id, begin, index, position,
+                            position != SIZE_MAX ? (int) slots[position].kind : -1,
+                            node != nullptr ? ggml_op_desc(node) : "-",
+                            node != nullptr ? ggml_type_name(node->type) : "-");
+                }
                 break;
             }
         }
-        if (!packed || !parameters.finish()) {
+        if (packed && !parameters.finish()) {
+            packed = false;
+            if (debug && qwen2) {
+                fprintf(stderr, "dayan-mega-debug: graph %u from slot %zu: parameter packet not complete\n",
+                        (unsigned) graph.id, begin);
+            }
+        }
+        if (!packed) {
             continue;
+        }
+        if (debug && qwen2) {
+            fprintf(stderr, "dayan-mega-debug: graph %u launches slots %zu..%zu (residual_pending=%d)\n",
+                    (unsigned) graph.id, begin, end, ctx.residual_pending ? 1 : 0);
         }
         npu_buffer_t * roots[kDayanMegaRootCount] = {};
         for (size_t index = 0; index < kDayanMegaRootCount; ++index) {

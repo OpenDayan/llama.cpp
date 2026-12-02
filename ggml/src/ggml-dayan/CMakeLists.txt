@@ -52,7 +52,8 @@ set(DAYAN_MEGA_GRAPHS
     mega-graph/linear.inc
     mega-graph/full.inc
     mega-graph/dense-ffn.inc
-    mega-graph/moe-ffn.inc)
+    mega-graph/moe-ffn.inc
+    mega-graph/qwen2.inc)
 
 set(DAYAN_KERNEL_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/ggml-dayan-kernels.o")
 set(DAYAN_MEGA_EXECUTOR_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/ggml-dayan-mega-executor.o")

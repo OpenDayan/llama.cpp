@@ -1,6 +1,6 @@
 # Mega graph definitions
 
-`qwen35.inc` registers graphs and composes the shared attention and FFN fragments. C++ includes each fragment to generate graph IDs, launch selection, host slot matching and packing, parameter counts, and device operations. CMake tracks these files for both host and device builds. There is no generated header to update or separate generation command.
+`qwen35.inc` registers graphs and composes the shared attention and FFN fragments; `qwen2.inc` is the whole Qwen2 layer, registered at the end of the same file. C++ includes each fragment to generate graph IDs, launch selection, host slot matching and packing, parameter counts, and device operations. CMake tracks these files for both host and device builds. There is no generated header to update or separate generation command.
 
 Each step declares its name, ggml slot kind, typed device function, number of following cluster barriers, slot matching mode, and host packing expression:
 

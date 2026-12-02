@@ -3461,7 +3461,9 @@ static int ggml_backend_dayan_mega_launch(void * context,
         const auto kind = ggml_dayan_mega_detail::graph_kind(graph);
         const char * tag = std::getenv("GGML_DAYAN_MEGA_TAG");
         ggml_backend_dayan_init_launch_attrs(
-            ctx, tag && tag[0] ? tag : kind.linear ? "q35-linear" : "q35-full-mega", &attrs);
+            ctx, tag && tag[0] ? tag :
+                 graph == kDayanMegaQwen2DenseBf16Ffn || graph == kDayanMegaQwen2DenseBf16 ? "qwen2-mega" :
+                 kind.linear ? "q35-linear" : "q35-full-mega", &attrs);
         attrs.config = ctx->device->topology.launch(true);
         const auto launch = ctx->device->topology.cores == 1 ? qwen35_mega_1c : kind.moe ? qwen35_moe_mega : qwen35_dense_mega;
         status = launch(
@@ -3533,6 +3535,7 @@ static enum ggml_status ggml_backend_dayan_graph_compute(ggml_backend_t backend,
     const ggml_backend_dayan_mega_runtime mega_runtime = {
         ctx,
         ggml_backend_dayan_mega_enabled(ctx),
+        ctx->device->topology.cores == 1,
         ggml_backend_dayan_mega_resolve,
         ggml_backend_dayan_mega_prepare_workspace,
         ggml_backend_dayan_mega_launch,
@@ -3542,7 +3545,7 @@ static enum ggml_status ggml_backend_dayan_graph_compute(ggml_backend_t backend,
     for (size_t slot_index = 0; slot_index < plan.slots.size(); ++slot_index) {
         ctx->active_slot = slot_index;
         const ggml_backend_dayan_mega_result mega =
-            ggml_backend_dayan_try_qwen35_mega(mega_runtime, plan.slots, slot_index);
+            ggml_backend_dayan_try_qwen35_mega(mega_runtime, plan.slots, slot_index, split_boundary);
         if (mega.launched) {
             ++ggml_backend_dayan_mega_launch_count;
             status = mega.status;
