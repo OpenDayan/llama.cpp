@@ -92,9 +92,11 @@ static inline uint64_t dayan_partition_begin(uint64_t elements, uint32_t index, 
 struct DayanTopology {
     uint32_t cores = 0;
     uint32_t clusters = 0;
+    bool physical_single_core = false;
 
     bool init(const npu_runtime_topology_t & info) {
         cores = clusters = 0;
+        physical_single_core = false;
         if (info.cluster_count == 0 || info.cluster_count > 32 || info.cores_per_cluster == 0 || info.cores_per_cluster > 32 ||
             !info.enabled_cluster_mask || !info.enabled_core_mask ||
             (info.cluster_count < 32 && (info.enabled_cluster_mask >> info.cluster_count)) ||
@@ -105,6 +107,7 @@ struct DayanTopology {
         for (uint32_t mask = info.enabled_cluster_mask; mask; mask &= mask - 1) { ++enabled_clusters; }
         for (uint32_t mask = info.enabled_core_mask; mask; mask &= mask - 1) { ++enabled_cores; }
         cores = enabled_clusters * enabled_cores;
+        physical_single_core = info.cluster_count == 1 && info.cores_per_cluster == 1;
         clusters = info.cores_per_cluster == 4 && info.enabled_core_mask == 0xf ? enabled_clusters : 0;
         return true;
     }
@@ -168,6 +171,35 @@ struct DayanFlashAttentionConfig {
     uint64_t v_batch_stride;
     uint64_t cluster_workspace = 0;
 };
+
+namespace ggml_dayan_padding {
+constexpr uint32_t flag = 2;
+constexpr uint32_t max_kv = 1024;
+constexpr uint32_t words = max_kv / 32;
+} // namespace ggml_dayan_padding
+
+// Mask metadata is sent only to the native single-core prefill path.
+struct DayanFlashAttentionPaddingConfig {
+    DayanFlashAttentionConfig attention;
+    uint32_t valid[ggml_dayan_padding::words];
+};
+
+static constexpr bool dayan_flash_attention_use_tiled_prefill(uint32_t q_len, uint32_t dim) {
+    return q_len > 1 && (dim == 64 || dim == 128);
+}
+
+namespace ggml_dayan_flash_decode {
+constexpr uint32_t kHeadRows = 32;
+constexpr uint32_t kKeyTile = 128;
+constexpr uint32_t kVPanel = 32;
+
+constexpr bool supported(uint32_t q_len, uint32_t kv_len, uint32_t q_heads, uint32_t kv_heads,
+                         uint32_t dim, uint32_t flags, uint32_t offset) {
+    return q_len == 1 && kv_len && q_heads && kv_heads && q_heads % kv_heads == 0 &&
+           (dim == 64 || dim == 128) && flags <= 1 && (flags ? offset < kv_len : offset == 0) &&
+           q_heads / kv_heads <= kHeadRows;
+}
+} // namespace ggml_dayan_flash_decode
 
 static inline bool dayan_flash_attention_use_split_kv(uint32_t q_len, uint32_t kv_len) {
     return q_len == 1 && kv_len >= 512;
@@ -936,6 +968,34 @@ int flash_attention_bf16_1c(npu_buffer_t *                    config,
                             npu_buffer_t *                    result,
                             const npu_kernel_launch_attrs_t * launch_attrs);
 int flash_attention_fp16_1c(npu_buffer_t *                    config,
+                            npu_buffer_t *                    q,
+                            npu_buffer_t *                    k,
+                            npu_buffer_t *                    v,
+                            npu_buffer_t *                    output,
+                            npu_buffer_t *                    result,
+                            const npu_kernel_launch_attrs_t * launch_attrs);
+int flash_attention_prefill_bf16_1c(npu_buffer_t *                    config,
+                            npu_buffer_t *                    q,
+                            npu_buffer_t *                    k,
+                            npu_buffer_t *                    v,
+                            npu_buffer_t *                    output,
+                            npu_buffer_t *                    result,
+                            const npu_kernel_launch_attrs_t * launch_attrs);
+int flash_attention_prefill_fp16_1c(npu_buffer_t *                    config,
+                            npu_buffer_t *                    q,
+                            npu_buffer_t *                    k,
+                            npu_buffer_t *                    v,
+                            npu_buffer_t *                    output,
+                            npu_buffer_t *                    result,
+                            const npu_kernel_launch_attrs_t * launch_attrs);
+int flash_attention_decode_bf16_1c(npu_buffer_t *                    config,
+                            npu_buffer_t *                    q,
+                            npu_buffer_t *                    k,
+                            npu_buffer_t *                    v,
+                            npu_buffer_t *                    output,
+                            npu_buffer_t *                    result,
+                            const npu_kernel_launch_attrs_t * launch_attrs);
+int flash_attention_decode_fp16_1c(npu_buffer_t *                    config,
                             npu_buffer_t *                    q,
                             npu_buffer_t *                    k,
                             npu_buffer_t *                    v,

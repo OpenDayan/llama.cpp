@@ -75,7 +75,9 @@ static inline float u32_as_float(uint32_t value) {
     return bits.f;
 }
 
+#    define GGML_DAYAN_NATIVE_1C_ATTENTION
 #    include "ggml-dayan-flash-attention.h"
+#    undef GGML_DAYAN_NATIVE_1C_ATTENTION
 #    include "ggml-dayan-gated-delta-net.h"
 #endif
 
@@ -949,6 +951,122 @@ __kernel__ void flash_attention_fp16_1c(const DayanFlashAttentionConfig * config
 
     const int status = ggml_dayan_flash_attention_detail::run<ggml_dayan_matmul_detail::Fp16Format, 1>(
         config, q, k, v, output);
+    DAYAN_PARAMS_IF(status < 0) {
+        DAYAN_PARAMS_ERROR();
+    }
+    if (dayan_task_id(DAYAN_TASK_X) == 0U && dayan_task_id(DAYAN_TASK_Y) == 0U) {
+        *result = status;
+    }
+}
+
+__kernel__ void flash_attention_prefill_bf16_1c(const DayanFlashAttentionConfig * config,
+                                        const uint16_t *                  q,
+                                        const uint16_t *                  k,
+                                        const uint16_t *                  v,
+                                        float *                           output,
+                                        int64_t *                         result) {
+    dayan_acquire_config(config);
+    DAYAN_PARAMS_IF(result == nullptr) {
+        return;
+    }
+#if defined(ENABLE_PARAMS_CHECK)
+    if (dayan_task_id(DAYAN_TASK_X) == 0U && dayan_task_id(DAYAN_TASK_Y) == 0U) { *result = -22; }
+#endif
+    DAYAN_PARAMS_IF(config == nullptr) {
+        return;
+    }
+
+    const uint32_t * valid = nullptr;
+    if (config->flags == ggml_dayan_padding::flag) {
+        const auto * padded = reinterpret_cast<const DayanFlashAttentionPaddingConfig *>(config);
+        dayan_acquire_config(padded);
+        valid = padded->valid;
+    }
+    const int status = ggml_dayan_flash_attention_optimized_detail::run<ggml_dayan_matmul_detail::Bf16Format>(config, q, k, v, output, valid);
+    DAYAN_PARAMS_IF(status < 0) {
+        DAYAN_PARAMS_ERROR();
+    }
+    if (dayan_task_id(DAYAN_TASK_X) == 0U && dayan_task_id(DAYAN_TASK_Y) == 0U) {
+        *result = status;
+    }
+}
+
+__kernel__ void flash_attention_prefill_fp16_1c(const DayanFlashAttentionConfig * config,
+                                        const uint16_t *                  q,
+                                        const uint16_t *                  k,
+                                        const uint16_t *                  v,
+                                        float *                           output,
+                                        int64_t *                         result) {
+    dayan_acquire_config(config);
+    DAYAN_PARAMS_IF(result == nullptr) {
+        return;
+    }
+#if defined(ENABLE_PARAMS_CHECK)
+    if (dayan_task_id(DAYAN_TASK_X) == 0U && dayan_task_id(DAYAN_TASK_Y) == 0U) { *result = -22; }
+#endif
+    DAYAN_PARAMS_IF(config == nullptr) {
+        return;
+    }
+
+    const uint32_t * valid = nullptr;
+    if (config->flags == ggml_dayan_padding::flag) {
+        const auto * padded = reinterpret_cast<const DayanFlashAttentionPaddingConfig *>(config);
+        dayan_acquire_config(padded);
+        valid = padded->valid;
+    }
+    const int status = ggml_dayan_flash_attention_optimized_detail::run<ggml_dayan_matmul_detail::Fp16Format>(config, q, k, v, output, valid);
+    DAYAN_PARAMS_IF(status < 0) {
+        DAYAN_PARAMS_ERROR();
+    }
+    if (dayan_task_id(DAYAN_TASK_X) == 0U && dayan_task_id(DAYAN_TASK_Y) == 0U) {
+        *result = status;
+    }
+}
+
+__kernel__ void flash_attention_decode_bf16_1c(const DayanFlashAttentionConfig * config,
+                                        const uint16_t *                  q,
+                                        const uint16_t *                  k,
+                                        const uint16_t *                  v,
+                                        float *                           output,
+                                        int64_t *                         result) {
+    dayan_acquire_config(config);
+    DAYAN_PARAMS_IF(result == nullptr) {
+        return;
+    }
+#if defined(ENABLE_PARAMS_CHECK)
+    if (dayan_task_id(DAYAN_TASK_X) == 0U && dayan_task_id(DAYAN_TASK_Y) == 0U) { *result = -22; }
+#endif
+    DAYAN_PARAMS_IF(config == nullptr) {
+        return;
+    }
+
+    const int status = ggml_dayan_flash_decode::run<ggml_dayan_matmul_detail::Bf16Format>(config, q, k, v, output);
+    DAYAN_PARAMS_IF(status < 0) {
+        DAYAN_PARAMS_ERROR();
+    }
+    if (dayan_task_id(DAYAN_TASK_X) == 0U && dayan_task_id(DAYAN_TASK_Y) == 0U) {
+        *result = status;
+    }
+}
+
+__kernel__ void flash_attention_decode_fp16_1c(const DayanFlashAttentionConfig * config,
+                                        const uint16_t *                  q,
+                                        const uint16_t *                  k,
+                                        const uint16_t *                  v,
+                                        float *                           output,
+                                        int64_t *                         result) {
+    dayan_acquire_config(config);
+    DAYAN_PARAMS_IF(result == nullptr) {
+        return;
+    }
+#if defined(ENABLE_PARAMS_CHECK)
+    if (dayan_task_id(DAYAN_TASK_X) == 0U && dayan_task_id(DAYAN_TASK_Y) == 0U) { *result = -22; }
+#endif
+    DAYAN_PARAMS_IF(config == nullptr) {
+        return;
+    }
+
+    const int status = ggml_dayan_flash_decode::run<ggml_dayan_matmul_detail::Fp16Format>(config, q, k, v, output);
     DAYAN_PARAMS_IF(status < 0) {
         DAYAN_PARAMS_ERROR();
     }
@@ -1931,6 +2049,23 @@ DAYAN_KERNEL_RESOURCE_DESC_EX(flash_attention_bf16_1c, 1U, 6, DAYAN_KERNEL_RESOU
                               6, 2, 2, 0, 26, 0);
 DAYAN_KERNEL_RESOURCE_DESC_EX(flash_attention_fp16_1c, 1U, 6, DAYAN_KERNEL_RESOURCE_LOCKED_TASK, 0, DAYAN_DESC_URAM_BYTES(MATMUL_DAYAN_1C_URAM_BYTES),
                               6, 2, 2, 0, 26, 0);
+#define DAYAN_TILED_PREFILL_DESC(kernel) \
+    DAYAN_KERNEL_RESOURCE_DESC_EX(kernel, 1U, ggml_dayan_flash_attention_policy::kChildren, DAYAN_KERNEL_RESOURCE_LOCKED_TASK, 0, \
+                                  DAYAN_DESC_URAM_BYTES(MATMUL_DAYAN_1C_URAM_BYTES), \
+                                  6, ggml_dayan_flash_attention_policy::kMatContexts, 2, 0, ggml_dayan_flash_attention_policy::kLocalResources, 0)
+DAYAN_TILED_PREFILL_DESC(flash_attention_prefill_bf16_1c);
+DAYAN_TILED_PREFILL_DESC(flash_attention_prefill_fp16_1c);
+#undef DAYAN_TILED_PREFILL_DESC
+
+#define DAYAN_PACKED_DECODE_DESC(kernel) \
+    DAYAN_KERNEL_RESOURCE_DESC_EX(kernel, 1U, ggml_dayan_flash_decode::kThreads, DAYAN_KERNEL_RESOURCE_LOCKED_TASK, 0, \
+                                  DAYAN_DESC_URAM_BYTES(ggml_dayan_flash_decode::kUramBytes), \
+                                  ggml_dayan_flash_decode::kLsuGroups, ggml_dayan_flash_decode::kMatGroups, \
+                                  ggml_dayan_flash_decode::kVecGroups, 0, ggml_dayan_flash_decode::kResources, 0)
+DAYAN_PACKED_DECODE_DESC(flash_attention_decode_bf16_1c);
+DAYAN_PACKED_DECODE_DESC(flash_attention_decode_fp16_1c);
+#undef DAYAN_PACKED_DECODE_DESC
+
 DAYAN_KERNEL_RESOURCE_DESC_EX(flash_attention_bf16_4c, 1U, 6, 0, sizeof(DayanClusterState), DAYAN_DESC_URAM_BYTES(1536U * 1024U),
                               6, 2, 2, 0, 26, kDayanClusterResources);
 DAYAN_KERNEL_RESOURCE_DESC_EX(flash_attention_fp16_4c, 1U, 6, 0, sizeof(DayanClusterState), DAYAN_DESC_URAM_BYTES(1536U * 1024U),
