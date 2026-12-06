@@ -310,6 +310,18 @@ struct ggml_backend_dayan_slot_implementation {
     uint32_t     task_dim_y = 1;
 };
 
+static bool ggml_backend_dayan_use_packed_decode(const ggml_tensor * node, bool physical_1c,
+                                                uint32_t causal_offset, uint32_t kv_len) {
+    const ggml_tensor * q = node->src[0];
+    const ggml_tensor * k = node->src[1];
+    const ggml_tensor * v = node->src[2];
+    return physical_1c && kv_len >= 512 && ((reinterpret_cast<uintptr_t>(q->data) |
+           reinterpret_cast<uintptr_t>(k->data) | reinterpret_cast<uintptr_t>(v->data) |
+           reinterpret_cast<uintptr_t>(node->data)) & 63U) == 0 &&
+           ggml_dayan_flash_decode::supported(q->ne[1], kv_len, q->ne[2], k->ne[2], q->ne[0],
+                                             node->src[3] != nullptr, causal_offset);
+}
+
 static bool ggml_backend_dayan_is_mxfp4_slot(const ggml_backend_dayan_graph_slot & slot);
 
 static ggml_backend_dayan_slot_implementation
@@ -603,10 +615,18 @@ ggml_backend_dayan_slot_implementation_info(const ggml_backend_dayan_graph_slot 
             const bool bf16 = node->src[0]->type == GGML_TYPE_BF16;
             uint32_t causal_offset = 0;
             uint32_t kv_len = 0;
+            const bool physical_1c = topology.physical_single_core;
             const bool split_kv = topology.clusters && ggml_backend_dayan_flash_attention_lengths(node, &causal_offset, &kv_len) &&
                                   dayan_flash_attention_use_split_kv(node->src[0]->ne[1], kv_len);
+            const bool tiled_prefill = physical_1c && dayan_flash_attention_use_tiled_prefill(node->src[0]->ne[1], node->src[0]->ne[0]);
+            const bool packed_decode = physical_1c && node->src[0]->ne[1] == 1 &&
+                ggml_backend_dayan_flash_attention_lengths(node, &causal_offset, &kv_len) &&
+                ggml_backend_dayan_use_packed_decode(node, physical_1c, causal_offset, kv_len);
             const bool four_core = topology.clusters && (node->src[0]->ne[1] > 64 || split_kv);
-            result = { "ggml_backend_dayan_flash_attention", bf16 ? "flash-attn-bf16" : "flash-attn-fp16",
+            result = { "ggml_backend_dayan_flash_attention",
+                       packed_decode ? (bf16 ? "flash-dec-bf16" : "flash-dec-fp16") : (bf16 ? "flash-attn-bf16" : "flash-attn-fp16"),
+                       tiled_prefill ? (bf16 ? "flash_attention_prefill_bf16_1c" : "flash_attention_prefill_fp16_1c") :
+                       packed_decode ? (bf16 ? "flash_attention_decode_bf16_1c" : "flash_attention_decode_fp16_1c") :
                        split_kv ? (bf16 ? "flash_attention_decode_bf16_4c" : "flash_attention_decode_fp16_4c") :
                        four_core ? (bf16 ? "flash_attention_bf16_4c" : "flash_attention_fp16_4c") :
                                    (bf16 ? "flash_attention_bf16_1c" : "flash_attention_fp16_1c"),
@@ -2891,6 +2911,34 @@ static int ggml_backend_dayan_norm_pipeline(ggml_backend_dayan_context *        
     return status;
 }
 
+static bool ggml_backend_dayan_pack_key_padding(const ggml_tensor * mask, uint32_t q_len, uint32_t kv_len,
+                                                uint32_t (& valid)[ggml_dayan_padding::words]) {
+    const auto * vals = static_cast<const uint16_t *>(mask->data);
+    bool any = false;
+    for (uint32_t k = 0; k < kv_len; ++k) {
+        const uint16_t value = vals[k];
+        if ((value & 0x7fffU) == 0) {
+            valid[k / 32] |= uint32_t{1} << (k % 32);
+            any = true;
+        } else if (value != 0xfc00U) {
+            return false;
+        }
+    }
+    if (!any) {
+        return false;
+    }
+    for (uint32_t q = 1; q < q_len; ++q) {
+        const auto * row = vals + (size_t) q * kv_len;
+        for (uint32_t k = 0; k < kv_len; ++k) {
+            const bool keep = (valid[k / 32] >> (k % 32)) & 1U;
+            if (keep ? (row[k] & 0x7fffU) != 0 : row[k] != 0xfc00U) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static int ggml_backend_dayan_flash_attention(ggml_backend_dayan_context * ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -2900,12 +2948,47 @@ static int ggml_backend_dayan_flash_attention(ggml_backend_dayan_context * ctx, 
 
     uint32_t causal_offset = 0;
     uint32_t kv_len        = 0;
-    if (!ggml_backend_dayan_flash_attention_lengths(dst, &causal_offset, &kv_len)) {
-        GGML_LOG_ERROR("%s: unsupported Flash-Attention mask\n", __func__);
-        return -1;
+    const bool physical_1c = ctx->device->topology.physical_single_core;
+    const bool tiled_prefill = physical_1c && dayan_flash_attention_use_tiled_prefill(q->ne[1], q->ne[0]);
+    const ggml_tensor * mask = dst->src[3];
+    const bool padding_candidate = tiled_prefill && q->ne[0] == 64 && q->ne[3] == 1 &&
+        q->ne[1] <= ggml_dayan_padding::max_kv && k->ne[1] > 0 && k->ne[1] <= ggml_dayan_padding::max_kv &&
+        mask && mask->data && mask->type == GGML_TYPE_F16 && mask->ne[0] == k->ne[1] && mask->ne[1] == q->ne[1] &&
+        mask->ne[2] == 1 && mask->ne[3] == 1 && ggml_is_contiguous(mask);
+    const ggml_tensor * mask_source = mask;
+    const ggml_tensor * mask_input = dst;
+    ggml_tensor mask_view;
+    ggml_tensor op_view;
+    std::vector<uint16_t> mask_values;
+    if (padding_candidate) {
+        const auto buffer = mask->view_src ? mask->view_src->buffer : mask->buffer;
+        if (buffer && !ggml_backend_buffer_is_host(buffer)) {
+            // A device-side copy may leave the host mirror stale.
+            mask_values.resize((size_t) ggml_nelements(mask));
+            ggml_backend_tensor_get(mask, mask_values.data(), 0, ggml_nbytes(mask));
+            mask_view = *mask;
+            mask_view.data = mask_values.data();
+            op_view = *dst;
+            op_view.src[3] = &mask_view;
+            mask_source = &mask_view;
+            mask_input = &op_view;
+        }
+    }
+    DayanFlashAttentionPaddingConfig padding = {};
+    bool is_padding = false;
+    if (!ggml_backend_dayan_flash_attention_lengths(mask_input, &causal_offset, &kv_len)) {
+        if (!padding_candidate || !ggml_backend_dayan_pack_key_padding(mask_source, q->ne[1], k->ne[1], padding.valid)) {
+            GGML_LOG_ERROR("%s: unsupported Flash-Attention mask\n", __func__);
+            return -1;
+        }
+        is_padding = true;
+        causal_offset = 0;
+        kv_len = (uint32_t) k->ne[1];
     }
 
-    DayanFlashAttentionConfig config = {
+    const bool packed_decode = ggml_backend_dayan_use_packed_decode(dst, physical_1c, causal_offset, kv_len);
+    auto & config = padding.attention;
+    config = {
         (uint32_t) q->ne[3],
         (uint32_t) q->ne[2],
         (uint32_t) k->ne[2],
@@ -2926,26 +3009,28 @@ static int ggml_backend_dayan_flash_attention(ggml_backend_dayan_context * ctx, 
         v->nb[3],
     };
     std::memcpy(&config.scale_bits, &scale, sizeof(scale));
-    if (dst->src[3] != nullptr) {
-        config.flags = 1U;
-    }
+    config.flags = is_padding ? ggml_dayan_padding::flag : (mask != nullptr ? 1U : 0U);
 
     ggml_backend_dayan_buffers buffers;
-    int status = ggml_backend_dayan_prepare_launch_buffers(ctx, &config, sizeof(config), sizeof(int64_t), &buffers);
+    const size_t config_bytes = is_padding ? sizeof(padding) : sizeof(config);
+    int status = ggml_backend_dayan_prepare_launch_buffers(ctx, &padding, config_bytes, sizeof(int64_t), &buffers);
     if (status == 0) {
         npu_kernel_launch_attrs_t attrs;
         const bool split_kv = ctx->device->topology.clusters && dayan_flash_attention_use_split_kv(config.q_len, config.kv_len);
         const bool four_core = ctx->device->topology.clusters && (config.q_len > 64 || split_kv);
-        const char * name = q->type == GGML_TYPE_BF16 ? "flash-attn-bf16" : "flash-attn-fp16";
+        const bool bf16 = q->type == GGML_TYPE_BF16;
+        const char * name = packed_decode ? (bf16 ? "flash-dec-bf16" : "flash-dec-fp16") :
+                                            (bf16 ? "flash-attn-bf16" : "flash-attn-fp16");
         if (four_core) {
             ggml_backend_dayan_init_matmul_launch_attrs(ctx, name, &attrs);
         } else {
             ggml_backend_dayan_init_native_launch_attrs(ctx, name, (uint64_t) config.batch * config.q_heads, &attrs);
         }
         if (q->type == GGML_TYPE_BF16 || q->type == GGML_TYPE_F16) {
-            const auto kernel = q->type == GGML_TYPE_BF16 ?
-                (split_kv ? flash_attention_decode_bf16_4c : four_core ? flash_attention_bf16_4c : flash_attention_bf16_1c) :
-                (split_kv ? flash_attention_decode_fp16_4c : four_core ? flash_attention_fp16_4c : flash_attention_fp16_1c);
+            const auto kernel = tiled_prefill ? (bf16 ? flash_attention_prefill_bf16_1c : flash_attention_prefill_fp16_1c) :
+                packed_decode ? (bf16 ? flash_attention_decode_bf16_1c : flash_attention_decode_fp16_1c) :
+                bf16 ? (split_kv ? flash_attention_decode_bf16_4c : four_core ? flash_attention_bf16_4c : flash_attention_bf16_1c) :
+                       (split_kv ? flash_attention_decode_fp16_4c : four_core ? flash_attention_fp16_4c : flash_attention_fp16_1c);
             status = kernel(buffers.config, ggml_backend_dayan_tensor_buffer(q), ggml_backend_dayan_tensor_buffer(k),
                             ggml_backend_dayan_tensor_buffer(v), ggml_backend_dayan_tensor_buffer(dst), buffers.result, &attrs);
         } else {
