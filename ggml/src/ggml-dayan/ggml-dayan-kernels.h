@@ -150,6 +150,12 @@ struct DayanMatmulPairConfig {
     DayanMatmulConfig second;
 };
 
+constexpr uint32_t kDayanFlashAttentionFp16P = 4U;
+
+static constexpr bool dayan_flash_attention_use_compact_prefill(uint32_t q_len, uint32_t dim) {
+    return q_len > 1 && dim >= 64 && dim <= 256 && dim % 64 == 0;
+}
+
 struct DayanFlashAttentionConfig {
     uint32_t batch;
     uint32_t q_heads;
