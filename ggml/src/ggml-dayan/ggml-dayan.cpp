@@ -310,6 +310,12 @@ struct ggml_backend_dayan_slot_implementation {
     uint32_t     task_dim_y = 1;
 };
 
+static bool ggml_backend_dayan_use_fp16_p(const ggml_tensor * q, bool physical_1c) {
+    const char * option = std::getenv("GGML_DAYAN_FA_FP16_P");
+    return physical_1c && q->type == GGML_TYPE_F16 && option && strcmp(option, "1") == 0 &&
+           dayan_flash_attention_use_compact_prefill(q->ne[1], q->ne[0]);
+}
+
 static bool ggml_backend_dayan_use_packed_decode(const ggml_tensor * node, bool physical_1c,
                                                 uint32_t causal_offset, uint32_t kv_len) {
     const ggml_tensor * q = node->src[0];
@@ -618,7 +624,10 @@ ggml_backend_dayan_slot_implementation_info(const ggml_backend_dayan_graph_slot 
             const bool physical_1c = topology.physical_single_core;
             const bool split_kv = topology.clusters && ggml_backend_dayan_flash_attention_lengths(node, &causal_offset, &kv_len) &&
                                   dayan_flash_attention_use_split_kv(node->src[0]->ne[1], kv_len);
-            const bool tiled_prefill = physical_1c && dayan_flash_attention_use_tiled_prefill(node->src[0]->ne[1], node->src[0]->ne[0]);
+            const bool fp16_p = ggml_backend_dayan_use_fp16_p(node->src[0], physical_1c) &&
+                ggml_backend_dayan_flash_attention_lengths(node, &causal_offset, &kv_len);
+            const bool tiled_prefill = physical_1c && !fp16_p &&
+                dayan_flash_attention_use_tiled_prefill(node->src[0]->ne[1], node->src[0]->ne[0]);
             const bool packed_decode = physical_1c && node->src[0]->ne[1] == 1 &&
                 ggml_backend_dayan_flash_attention_lengths(node, &causal_offset, &kv_len) &&
                 ggml_backend_dayan_use_packed_decode(node, physical_1c, causal_offset, kv_len);
@@ -3011,6 +3020,11 @@ static int ggml_backend_dayan_flash_attention(ggml_backend_dayan_context * ctx, 
     std::memcpy(&config.scale_bits, &scale, sizeof(scale));
     config.flags = is_padding ? ggml_dayan_padding::flag : (mask != nullptr ? 1U : 0U);
 
+    const bool fp16_p = !is_padding && ggml_backend_dayan_use_fp16_p(q, physical_1c);
+    if (fp16_p) {
+        config.flags |= kDayanFlashAttentionFp16P;
+    }
+
     ggml_backend_dayan_buffers buffers;
     const size_t config_bytes = is_padding ? sizeof(padding) : sizeof(config);
     int status = ggml_backend_dayan_prepare_launch_buffers(ctx, &padding, config_bytes, sizeof(int64_t), &buffers);
@@ -3027,7 +3041,7 @@ static int ggml_backend_dayan_flash_attention(ggml_backend_dayan_context * ctx, 
             ggml_backend_dayan_init_native_launch_attrs(ctx, name, (uint64_t) config.batch * config.q_heads, &attrs);
         }
         if (q->type == GGML_TYPE_BF16 || q->type == GGML_TYPE_F16) {
-            const auto kernel = tiled_prefill ? (bf16 ? flash_attention_prefill_bf16_1c : flash_attention_prefill_fp16_1c) :
+            const auto kernel = tiled_prefill && !fp16_p ? (bf16 ? flash_attention_prefill_bf16_1c : flash_attention_prefill_fp16_1c) :
                 packed_decode ? (bf16 ? flash_attention_decode_bf16_1c : flash_attention_decode_fp16_1c) :
                 bf16 ? (split_kv ? flash_attention_decode_bf16_4c : four_core ? flash_attention_bf16_4c : flash_attention_bf16_1c) :
                        (split_kv ? flash_attention_decode_fp16_4c : four_core ? flash_attention_fp16_4c : flash_attention_fp16_1c);

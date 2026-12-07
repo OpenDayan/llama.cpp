@@ -949,8 +949,12 @@ __kernel__ void flash_attention_fp16_1c(const DayanFlashAttentionConfig * config
         return;
     }
 
-    const int status = ggml_dayan_flash_attention_detail::run<ggml_dayan_matmul_detail::Fp16Format, 1>(
-        config, q, k, v, output);
+    using namespace ggml_dayan_flash_attention_detail;
+    using ggml_dayan_matmul_detail::Fp16Format;
+    const bool compact_prefill = dayan_flash_attention_use_compact_prefill(config->q_len, config->head_dim) &&
+                                 dayan_uram_size() == Pipeline<64, true>::kUramBytes;
+    const int status = compact_prefill ? Pipeline<64, true>::run<Fp16Format, 1>(config, q, k, v, output) :
+                                         run<Fp16Format, 1>(config, q, k, v, output);
     DAYAN_PARAMS_IF(status < 0) {
         DAYAN_PARAMS_ERROR();
     }

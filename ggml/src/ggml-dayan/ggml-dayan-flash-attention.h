@@ -28,7 +28,9 @@
 
 namespace ggml_dayan_flash_attention_detail {
 
-template <long BlockRows> struct Pipeline {
+template <long BlockRows, bool Compact = false> struct Pipeline {
+
+static_assert(!Compact || BlockRows == 64, "Compact attention uses 64-row query tiles");
 
 static constexpr long kSlices = 2;
 static constexpr long kSlots = 2;
@@ -46,19 +48,22 @@ static constexpr long kUramBytes = BlockRows == 128 ? 1536 * 1024 : 768 * 1024;
 static constexpr long kQBytes = kBr * kMaxHeadDim * sizeof(uint16_t);
 static constexpr long kOBytes = kBr * kMaxHeadDim * sizeof(float);
 static constexpr long kPVBytes = kOBytes;
-static constexpr long kScoreBytes = kBr * kBc * sizeof(float);
+static constexpr long kScoreStride = kBc * sizeof(float) + (Compact ? 64 : 0);
+static constexpr long kScoreBytes = kBr * kScoreStride;
 static constexpr long kStateVectorBytes = kBr * 32;
 static constexpr long kMaskBytes = (kBr / 8) * (kBc / 8) * 32;
 static constexpr long kCtxQ = 0;
 static constexpr long kCtxO = kQBytes;
-static constexpr long kCtxTiles = kCtxO + kOBytes;
+// Compact reuses a single PV buffer and a single mask per Q slice.
+static constexpr long kCtxPV = kCtxO + kOBytes;
+static constexpr long kCtxTiles = kCtxPV + (Compact ? kPVBytes : 0);
 static constexpr long kTileScore = 0;
 static constexpr long kTilePV = kTileScore + kScoreBytes;
-static constexpr long kTileM = kTilePV + kPVBytes;
+static constexpr long kTileM = kTilePV + (Compact ? 0 : kPVBytes);
 static constexpr long kTileL = kTileM + kStateVectorBytes;
 static constexpr long kTileAlpha = kTileL + kStateVectorBytes;
 static constexpr long kTileMask = kTileAlpha + kStateVectorBytes;
-static constexpr long kTileBytes = kTileMask + kMaskBytes;
+static constexpr long kTileBytes = kTileMask + (Compact ? 0 : kMaskBytes);
 static constexpr long kContextBytes = kCtxTiles + kSlots * kTileBytes;
 static constexpr long kKBytes = kBc * kMaxHeadDim * sizeof(uint16_t);
 static constexpr long kVtBytes = kKBytes;
@@ -68,7 +73,8 @@ static constexpr long kUramZero = kUramVt0 + 2 * kVtBytes;
 static constexpr long kUramMaskRows = kUramZero + kVecBytes;
 static constexpr long kUramMaskCols = kUramMaskRows + kVecBytes;
 static constexpr long kUramMaskDelta = kUramMaskCols + kVecBytes;
-static_assert(kUramMaskDelta + kVecBytes <= kUramBytes, "Attention URAM exceeds allocation");
+static constexpr long kUramMask = kUramMaskDelta + kVecBytes;
+static_assert(kUramMask + (Compact ? kSlices * kMaskBytes : 0) <= kUramBytes, "Attention URAM exceeds allocation");
 static_assert(kLocalResources <= 32, "Attention exceeds the Local Resource window");
 
 static inline long min_long(long a, long b) { return a < b ? a : b; }
@@ -82,12 +88,25 @@ static inline void check(int status) {
 static inline dayan_resource_t q_resource(long slice) { return DAYAN_LOCAL_RESOURCE(slice); }
 static inline dayan_resource_t score_resource(long slice, long slot) { return DAYAN_LOCAL_RESOURCE(kSlices + slice * kSlots + slot); }
 static inline dayan_resource_t p_resource(long slice, long slot) { return DAYAN_LOCAL_RESOURCE(kSlices + kSlices * kSlots + slice * kSlots + slot); }
-static inline dayan_resource_t pv_resource(long slice, long slot) { return DAYAN_LOCAL_RESOURCE(kSlices + 2 * kSlices * kSlots + slice * kSlots + slot); }
+static inline dayan_resource_t pv_resource(long slice, long slot) { return DAYAN_LOCAL_RESOURCE(kSlices + 2 * kSlices * kSlots + slice * (Compact ? 1 : kSlots) + (Compact ? 0 : slot)); }
 static inline dayan_resource_t state_resource(long slice, long slot) { return DAYAN_LOCAL_RESOURCE(kSlices + 3 * kSlices * kSlots + slice * kSlots + slot); }
 static inline dayan_resource_t o_resource(long slice, long slot) { return DAYAN_LOCAL_RESOURCE(kSlices + 4 * kSlices * kSlots + slice * kSlots + slot); }
 static inline dayan_resource_t kv_resource(bool v, long slot) { return DAYAN_LOCAL_RESOURCE(kLocalResources - 4 + 2 * v + slot); }
 static inline long tile_offset(long slice, long slot) {
     return slice * kContextBytes + kCtxTiles + slot * kTileBytes;
+}
+static inline long pv_offset(long slice, long slot) {
+    return Compact ? slice * kContextBytes + kCtxPV : tile_offset(slice, slot) + kTilePV;
+}
+static inline long mask_offset(long slice, long slot) {
+    return Compact ? kUramMask + slice * kMaskBytes : tile_offset(slice, slot) + kTileMask;
+}
+static inline long output_stride(long head_dim) { return head_dim * sizeof(float); }
+static inline long output_swizzle(long head_dim) {
+    if constexpr (Compact) {
+        return MAT_BATCH_SWIZZLE(5, 2, head_dim == 256 ? 5 : head_dim == 128 ? 4 : 3);
+    }
+    return 0;
 }
 
 template <long Group> static inline void configure_lsu_rows(long row_bytes, long input_stride, long output_stride) {
@@ -289,13 +308,6 @@ struct State {
         }
         return count;
     }
-    long users(uint64_t block, long ki) const {
-        long count = 0;
-        for (long slice = 0; slice < kSlices; ++slice) {
-            count += ki < keys(block, slice, lane);
-        }
-        return count;
-    }
     uint64_t q_address(uint64_t block, long slice) const {
         return q + batch(block) * cfg->q_batch_stride + head(block) * cfg->q_head_stride +
                row(block, slice, lane) * cfg->q_row_stride;
@@ -313,10 +325,14 @@ struct State {
 };
 
 static inline long qk_swizzle(long head_dim) {
+    if constexpr (Compact) {
+        return head_dim == 128 ? MAT_BATCH_SWIZZLE(5, 2, 4) :
+               head_dim == 256 ? MAT_BATCH_SWIZZLE(5, 3, 4) : 0;
+    }
     return head_dim == 128 ? MAT_BATCH_SWIZZLE(5, 1, 5) :
            head_dim == 256 ? MAT_BATCH_SWIZZLE(5, 2, 5) : 0;
 }
-static constexpr long kVSwizzle = MAT_BATCH_SWIZZLE(5, 1, 5);
+static constexpr long kVSwizzle = Compact ? MAT_BATCH_SWIZZLE(5, 2, 4) : MAT_BATCH_SWIZZLE(5, 1, 5);
 
 static void load_q(void * argument) {
     const State & s = *(State *) argument;
@@ -352,11 +368,12 @@ template <int Cores, bool Value> static void load_kv(void * argument) {
     }
     for (uint64_t block = 0; block < s.blocks; ++block) {
         const long keys = s.shared_keys(block);
+        const long slice_keys[kSlices] = { s.keys(block, 0, s.lane), s.keys(block, 1, s.lane) };
         const uint64_t kv_base = s.kv_address(block, 0, Value);
         const uint64_t row_stride = Value ? s.cfg->v_row_stride : s.cfg->k_row_stride;
         for (long ki = 0; ki < keys; ++ki, ++generation) {
             const long slot = generation & 1;
-            const long users = s.users(block, ki);
+            const long users = (ki < slice_keys[0]) + (ki < slice_keys[1]);
             const long cols = s.cols(ki);
             const long offset = Value ? kUramVt0 + slot * kVtBytes : kUramK0 + slot * kKBytes;
             const auto local = kv_resource(Value, slot);
@@ -418,18 +435,23 @@ template <typename Format> static void calculate_qk(const State & s) {
     uint64_t phases = 0;
     uint64_t generation = 0;
     // Children allocate TCSR groups from zero; the root uses the remaining MAT group.
-    configure_mat<Format, kMatQK>(kBr, kBc, s.cfg->head_dim, s.cfg->head_dim * 2, s.cfg->head_dim * 2, kBc * 4);
+    configure_mat<Format, kMatQK>(kBr, kBc, s.cfg->head_dim, s.cfg->head_dim * 2, s.cfg->head_dim * 2, kScoreStride);
     __tx_mat_tcsr_write<kMatQK * MAT_GROUPSZ + MAT_ASWIZZLEMBS>(qk_swizzle(s.cfg->head_dim));
     __tx_mat_tcsr_write<kMatQK * MAT_GROUPSZ + MAT_BSWIZZLEMBS>(qk_swizzle(s.cfg->head_dim));
     for (uint64_t block = 0; block < s.blocks; ++block) {
         const long keys = s.shared_keys(block);
+        const long slice_keys[kSlices] = { s.keys(block, 0, s.lane), s.keys(block, 1, s.lane) };
+        const long rows[kSlices] = { s.rows(block, 0), s.rows(block, 1) };
+        const long visible[kSlices] = {
+            (s.cfg->flags & kFlagCausal) ? s.cfg->causal_offset + s.row(block, 0, s.lane) + rows[0] : s.cfg->kv_len,
+            (s.cfg->flags & kFlagCausal) ? s.cfg->causal_offset + s.row(block, 1, s.lane) + rows[1] : s.cfg->kv_len,
+        };
         for (long ki = 0; ki < keys; ++ki, ++generation) {
             const auto k = kv_resource(false, generation & 1);
             const long slot = ki & 1;
-            const long users = s.users(block, ki);
+            const long users = (ki < slice_keys[0]) + (ki < slice_keys[1]);
             for (long slice = 0, used = 0; slice < kSlices; ++slice) {
-                const long slice_keys = s.keys(block, slice, s.lane);
-                if (ki >= slice_keys) {
+                if (ki >= slice_keys[slice]) {
                     continue;
                 }
                 const auto q = q_resource(slice);
@@ -437,11 +459,18 @@ template <typename Format> static void calculate_qk(const State & s) {
                 // Both tokens protect the in-place score/P tile through the PV read.
                 const uint64_t outputs = DAYAN_RESOURCE_MASK(score_resource(slice, slot)) | DAYAN_RESOURCE_MASK(p_resource(slice, slot));
                 check(dayan_resource_wait(outputs, inputs, phases, 0));
-                __tx_mat_tcsr_write<kMatQK * MAT_GROUPSZ + MAT_M>(s.rows(block, slice) - 1);
-                __tx_mat_tcsr_write<kMatQK * MAT_GROUPSZ + MAT_N>(s.cols(ki) - 1);
+                const long cols = Compact ? extent(visible[slice] - ki * kBc, kBc) : s.cols(ki);
                 const long base = s.uram + slice * kContextBytes;
-                __tx_mat_mm<kMatQK>(s.uram + tile_offset(slice, slot) + kTileScore, base + kCtxQ, s.uram + kUramK0 + (generation & 1) * kKBytes);
-                const bool last = ki + 1 == slice_keys;
+                const long first = visible[slice] - rows[slice] - ki * kBc;
+                const long step = Compact && (s.cfg->flags & kFlagCausal) && first >= 0 && first < kBc - 1 ? 16 : kBr;
+                for (long row = 0; row < rows[slice]; row += step) {
+                    const long count = min_long(step, rows[slice] - row);
+                    __tx_mat_tcsr_write<kMatQK * MAT_GROUPSZ + MAT_M>(count - 1);
+                    __tx_mat_tcsr_write<kMatQK * MAT_GROUPSZ + MAT_N>((step == kBr ? cols : extent(first + row + count, kBc)) - 1);
+                    __tx_mat_mm<kMatQK>(s.uram + tile_offset(slice, slot) + kTileScore + row * kScoreStride,
+                                       base + kCtxQ + row * s.cfg->head_dim * 2, s.uram + kUramK0 + (generation & 1) * kKBytes);
+                }
+                const bool last = ki + 1 == slice_keys[slice];
                 // Q and K are reusable after their last MAT read, before softmax or PV.
                 check(dayan_resource_produce_mat(score_resource(slice, slot), 1, DAYAN_RESOURCE_MASK(k) | (last ? DAYAN_RESOURCE_MASK(q) : 0)));
                 if (last) {
@@ -459,30 +488,30 @@ template <typename Format> static void calculate_qk(const State & s) {
 static inline void initialize_vec() {
     using namespace ggml_dayan_vec_detail;
     configure_vec_grid(1);
-    configure_vec_iterator<kVecV0Base>(0, 0, 8 * kBc * 4, 0, kBc * 4);
+    configure_vec_iterator<kVecV0Base>(0, 0, 8 * kScoreStride, 0, kScoreStride);
     configure_vec_iterator<kVecV1Base>(0, 0, kVecBytes, 0);
     configure_vec_iterator<kVecV2Base>(0, 0, kVecBytes, 0);
-    configure_vec_iterator<kVecV3Base>(0, 0, 16 * 32, 0);
+    configure_vec_iterator<kVecV3Base>(0, 0, (kBc / 8) * 32, 0);
     // Iterator fields are unsigned; subtract row and column positions in VEC.
     configure_vec_iterator<VEC_S0_BASE>(0, 0, 8, 0);
     configure_vec_iterator<VEC_S1_BASE>(0, 0, 0, 8);
     __tx_vec_tcsr_write<VEC_S1_BASE>(kBr);
 }
 
-template <bool Mask, bool First> static inline void online_softmax(long base, long previous, long rows, uint32_t scale) {
+template <bool Mask, bool First> static inline void online_softmax(long base, long previous, long rows, uint32_t scale, bool normalize, long mask, long cols, bool fp16_p) {
     using namespace ggml_dayan_vec_detail;
-    // FlexVecAttentionSpec: 131 instructions, plus scale, constants, alpha store, and optional masks.
-    constexpr long instructions = Mask ? 231 : 167;
+    const long parts = Compact && Mask ? (cols + 7) / 8 : kBc / 8;
+    const long instructions = (Mask ? 13 : 9) * parts + 23 + normalize * (fp16_p ? 3 : 1);
     __tx_vec_tcsr_write<kVecDim2>((rows + 7) / 8 - 1);
     begin_vec_block(instructions);
     __tx_vec_lsu_g2v_broadcast32<1, 0>(scale);
     __tx_vec_lsu_g2v_broadcast32<1, 0>(0xff7fffffU);
     __tx_vec_lsu_g2v_broadcast32<1, 0>(0);
-    for (long part = 0; part < 16; ++part) {
+    for (long part = 0; part < parts; ++part) {
         __tx_vec_lsu_u2v<0, 0>(base + kTileScore + part * 32);
         __tx_vec_vv_fp32_mul<0, 0, 18, 0>();
         if constexpr (Mask) {
-            __tx_vec_lsu_u2s<0, 3>(base + kTileMask + part * 32);
+            __tx_vec_lsu_u2s<0, 3>(mask + part * 32);
             __tx_vec_vv_mux2<0, 17, 0, 0>();
         }
         if (part) {
@@ -500,14 +529,14 @@ template <bool Mask, bool First> static inline void online_softmax(long base, lo
     }
     __tx_vec_vv_fp32_max<1, 0, 16, 0>();
     // Q1 ages: new M=0, old M=1, zero=5, floor=6, scale=7.
-    for (long part = 0; part < 16; ++part) {
+    for (long part = 0; part < parts; ++part) {
         __tx_vec_lsu_u2v<0, 0>(base + kTileScore + part * 32);
         __tx_vec_vv_fp32_mul<0, 0, 23, 0>();
         __tx_vec_vv_fp32_sub<0, 0, 16, 0>();
         // ERU Exp2 exceeds the softmax error budget.
         __tx_vec_v_fp32_sfu<0, 0, 1>();
         if constexpr (Mask) {
-            __tx_vec_lsu_u2s<0, 3>(base + kTileMask + part * 32);
+            __tx_vec_lsu_u2s<0, 3>(mask + part * 32);
             __tx_vec_vv_mux2<0, 21, 0, 0>();
         }
         __tx_vec_lsu_v2u<0, 0>(base + kTileScore + part * 32);
@@ -529,25 +558,42 @@ template <bool Mask, bool First> static inline void online_softmax(long base, lo
     }
     __tx_vec_vv_fp32_mul<0, 0, 16, 0>();
     __tx_vec_vv_fp32_add<0, 3, 0, 0>();
+    if (normalize) {
+        __tx_vec_v_fp32_eru<0, 0, 1>();
+        if (fp16_p) {
+            __tx_vec_lsu_g2v_broadcast32<1, 0>(float_as_u32(0x1p-14f));
+            __tx_vec_vv_fp32_mul<0, 0, 16, 0>();
+        }
+    }
     __tx_vec_lsu_v2u<0, 1>(base + kTileL);
-    __tx_vec_lsu_v2u<20, 1>(base + kTileM);
+    if (normalize && fp16_p) {
+        __tx_vec_lsu_v2u<21, 1>(base + kTileM);
+    } else {
+        __tx_vec_lsu_v2u<20, 1>(base + kTileM);
+    }
     __asm__ volatile("" ::: "memory");
     __tx_vec_tcsr_write<kVecControl>(vec_control(instructions));
 }
 
-static bool prepare_mask(const State & s, long uram, uint64_t block, long slice, long ki) {
+static bool prepare_mask(long uram, long slice, long ki, long rows, long cols, long first, bool causal, long * geometry) {
     using namespace ggml_dayan_vec_detail;
-    const long rows = s.rows(block, slice);
-    const long cols = s.cols(ki);
-    const bool causal = !s.grouped_q && (s.cfg->flags & kFlagCausal);
-    const long first = s.row(block, slice, s.lane) + s.cfg->causal_offset - ki * kBc;
-    if (rows % 8 == 0 && cols == kBc && (!causal || first >= kBc - 1)) {
+    const bool col_tail = Compact ? cols % 8 != 0 : cols < kBc;
+    if (rows % 8 == 0 && !col_tail && (!Compact || cols == kBc) && (!causal || first >= kBc - 1)) {
         return false;
     }
-    const bool tail = rows % 8 || cols < kBc;
+    if constexpr (Compact) {
+        if (geometry[0] == rows && geometry[1] == cols && geometry[2] == first) {
+            return true;
+        }
+        // Previous state orders mask reuse; a new Q block must drain first.
+        if (ki == 0) {
+            dayan_wait_vec();
+        }
+    }
+    const bool tail = rows % 8 || col_tail;
     const long row_base = extent(first + kBr, kBr + kBc);
-    const long instructions = (causal ? 6 : 1) + (rows % 8 ? 7 : 0) + (cols < kBc ? 7 : 0) + (tail ? 4 : 0) + 1;
-    configure_vec_grid((rows + 7) / 8, kBc / 8);
+    const long instructions = (causal ? 6 : 1) + (rows % 8 ? 7 : 0) + (col_tail ? 7 : 0) + (tail ? 4 : 0) + 1;
+    configure_vec_grid((rows + 7) / 8, Compact ? (cols + 7) / 8 : kBc / 8);
     __tx_vec_tcsr_write<kVecV2Base + 3>(0);
     __tx_vec_tcsr_write<kVecV3Base + 4>(32);
     __tx_vec_tcsr_write<VEC_S0_BASE>(row_base);
@@ -576,7 +622,7 @@ static bool prepare_mask(const State & s, long uram, uint64_t block, long slice,
         __tx_vec_vv_int32_cmp<16, 17, 1, 0b011>();
         __tx_vec_lsu_g2v_mask_broadcast32<0, 0, 1>(0);
     }
-    if (cols < kBc) {
+    if (col_tail) {
         __tx_vec_s_iter_gets<1, 0, 0, 1>();
         __tx_vec_lsu_g2s<2>(cols + kBr);
         __tx_vec_s_int32_sub<1, 2, 1>();
@@ -589,7 +635,7 @@ static bool prepare_mask(const State & s, long uram, uint64_t block, long slice,
         __tx_vec_lsu_g2v_broadcast32<1, 2>(0);
         __tx_vec_vv_int32_cmp<0, 16, 0, 0b001>();
     }
-    __tx_vec_lsu_s2u<0, 3>(uram + tile_offset(slice, ki & 1) + kTileMask);
+    __tx_vec_lsu_s2u<0, 3>(uram + mask_offset(slice, ki & 1));
     __asm__ volatile("" ::: "memory");
     __tx_vec_tcsr_write<kVecControl>(vec_control(instructions));
     // Both softmax passes read the packed masks from URAM.
@@ -597,7 +643,36 @@ static bool prepare_mask(const State & s, long uram, uint64_t block, long slice,
     __tx_vec_tcsr_write<kVecDim3>(0);
     __tx_vec_tcsr_write<kVecV2Base + 3>(kVecBytes);
     __tx_vec_tcsr_write<kVecV3Base + 4>(0);
+    if constexpr (Compact) {
+        geometry[0] = rows;
+        geometry[1] = cols;
+        geometry[2] = first;
+    }
     return true;
+}
+
+static inline void pack_probabilities(long base, long rows, long cols) {
+    using namespace ggml_dayan_vec_detail;
+    dayan_wait_vec();
+    configure_vec_grid(rows);
+    configure_vec_iterator<kVecV0Base>(0, 0, kScoreStride, 0);
+    configure_vec_iterator<kVecV1Base>(0, 0, kScoreStride, 0);
+    constexpr long instructions = 7;
+    for (long part = 0; part < (cols + kVecLanes - 1) / kVecLanes; ++part) {
+        begin_vec_block(instructions);
+        __tx_vec_lsu_g2v_broadcast32<1, 0>(float_as_u32(0x1p14f));
+        __tx_vec_lsu_u2v<0, 0>(base + kTileScore + part * kVecBytes);
+        __tx_vec_vv_fp32_mul<0, 0, 16, 0>();
+        // Round toward zero to match TF32 truncation for normal scaled values.
+        __tx_vec_cvt_fp16_fp32<0, 0, 1>();
+        __tx_vec_shuffle_compress<0, 0>(0);
+        __tx_vec_lsu_g2s<0>(0xffffffffU);
+        __tx_vec_lsu_v2u_mask<0, 1, 0>(base + kTileScore + part * kVecBytes / 2);
+        start_vec_block(instructions);
+        // Drain before the next packed chunk overlaps the current input.
+        dayan_wait_vec();
+    }
+    initialize_vec();
 }
 
 static void softmax(void * argument) {
@@ -605,11 +680,22 @@ static void softmax(void * argument) {
     const long uram = (long) dayan_uram_base();
     uint64_t phases = 0;
     uint64_t state_phases = 0;
+    long mask_geometry[kSlices][3] = {};
+    const bool causal = !s.grouped_q && (s.cfg->flags & kFlagCausal);
+    const bool fp16_p = Compact && (s.cfg->flags & kDayanFlashAttentionFp16P);
     initialize_vec();
     for (uint64_t block = 0; block < s.blocks; ++block) {
-        for (long ki = 0; ki < s.shared_keys(block); ++ki) {
+        const long keys = s.shared_keys(block);
+        const long slice_keys[kSlices] = { s.keys(block, 0, s.lane), s.keys(block, 1, s.lane) };
+        const long slice_rows[kSlices] = { s.rows(block, 0), s.rows(block, 1) };
+        const long slice_first[kSlices] = {
+            s.row(block, 0, s.lane) + s.cfg->causal_offset,
+            s.row(block, 1, s.lane) + s.cfg->causal_offset,
+        };
+        for (long ki = 0; ki < keys; ++ki) {
+            const long available = s.cols(ki);
             for (long slice = 0; slice < kSlices; ++slice) {
-                if (ki >= s.keys(block, slice, s.lane)) {
+                if (ki >= slice_keys[slice]) {
                     continue;
                 }
                 const long slot = ki & 1;
@@ -618,18 +704,24 @@ static void softmax(void * argument) {
                 const uint64_t previous_state = ki == 0 ? 0 : DAYAN_RESOURCE_MASK(state_resource(slice, slot ^ 1));
                 // Publication phases also advance for the final state, which has no softmax reader.
                 check(dayan_resource_wait(state, score | previous_state, phases | (previous_state & ~state_phases), 0));
-                const bool masked = prepare_mask(s, uram, block, slice, ki);
+                const long rows = slice_rows[slice];
+                const long first = slice_first[slice] - ki * kBc;
+                const long cols = Compact ? min_long(available, causal ? extent(first + rows, kBc) : kBc) : available;
+                const bool masked = prepare_mask(uram, slice, ki, rows, cols, first, causal, mask_geometry[slice]);
                 const long base = uram + tile_offset(slice, slot);
                 const long previous = uram + tile_offset(slice, slot ^ 1);
-                const long rows = s.rows(block, slice);
+                const bool last = ki + 1 == slice_keys[slice];
+                const long mask = uram + mask_offset(slice, slot);
                 if (ki == 0) {
-                    if (masked) online_softmax<true, true>(base, previous, rows, s.scale);
-                    else online_softmax<false, true>(base, previous, rows, s.scale);
+                    if (masked) online_softmax<true, true>(base, previous, rows, s.scale, Compact && last, mask, cols, fp16_p);
+                    else online_softmax<false, true>(base, previous, rows, s.scale, Compact && last, mask, cols, fp16_p);
                 } else {
-                    if (masked) online_softmax<true, false>(base, previous, rows, s.scale);
-                    else online_softmax<false, false>(base, previous, rows, s.scale);
+                    if (masked) online_softmax<true, false>(base, previous, rows, s.scale, Compact && last, mask, cols, fp16_p);
+                    else online_softmax<false, false>(base, previous, rows, s.scale, Compact && last, mask, cols, fp16_p);
                 }
-                const bool last = ki + 1 == s.keys(block, slice, s.lane);
+                if (fp16_p) {
+                    pack_probabilities(base, rows, cols);
+                }
                 check(dayan_resource_produce_vec(p_resource(slice, slot), 1, score));
                 check(dayan_resource_produce_vec(state_resource(slice, slot), last ? 1 : 2, previous_state));
                 phases ^= score;
@@ -644,27 +736,47 @@ template <typename Format> static void calculate_pv(void * argument) {
     const State & s = *(State *) argument;
     uint64_t phases = 0;
     uint64_t generation = 0;
-    configure_mat<Format, 0>(kBr, s.cfg->head_dim, kBc, kBc * 4, kBc * 2, s.cfg->head_dim * 4);
+    configure_mat<Format, 0>(kBr, s.cfg->head_dim, kBc, kScoreStride, kBc * 2, output_stride(s.cfg->head_dim));
     constexpr long value_type = Format::kMatDataType == BaseNPUInstBuilder::DT_BF16 ?
         BaseNPUInstBuilder::DT_MATIN_BF16 : BaseNPUInstBuilder::DT_MATIN_FP16;
-    __tx_mat_tcsr_write<MAT_DATATYPE>(MAT_DATATYPE_PAIR(BaseNPUInstBuilder::DT_MATIN_TF32, value_type));
+    const long probability_type = Compact && (s.cfg->flags & kDayanFlashAttentionFp16P)
+        ? BaseNPUInstBuilder::DT_MATIN_FP16 : BaseNPUInstBuilder::DT_MATIN_TF32;
+    __tx_mat_tcsr_write<MAT_DATATYPE>(MAT_DATATYPE_PAIR(probability_type, value_type));
     __tx_mat_tcsr_write<MAT_BSWIZZLEMBS>(kVSwizzle);
+    if constexpr (Compact) {
+        __tx_mat_tcsr_write<MAT_CSWIZZLEMBS>(output_swizzle(s.cfg->head_dim));
+    }
     for (uint64_t block = 0; block < s.blocks; ++block) {
         const long keys = s.shared_keys(block);
+        const long slice_keys[kSlices] = { s.keys(block, 0, s.lane), s.keys(block, 1, s.lane) };
+        const long rows[kSlices] = { s.rows(block, 0), s.rows(block, 1) };
+        const long visible[kSlices] = {
+            (s.cfg->flags & kFlagCausal) ? s.cfg->causal_offset + s.row(block, 0, s.lane) + rows[0] : s.cfg->kv_len,
+            (s.cfg->flags & kFlagCausal) ? s.cfg->causal_offset + s.row(block, 1, s.lane) + rows[1] : s.cfg->kv_len,
+        };
         for (long ki = 0; ki < keys; ++ki, ++generation) {
             const auto v = kv_resource(true, generation & 1);
             const long slot = ki & 1;
-            const long users = s.users(block, ki);
+            const long users = (ki < slice_keys[0]) + (ki < slice_keys[1]);
             for (long slice = 0, used = 0; slice < kSlices; ++slice) {
-                if (ki >= s.keys(block, slice, s.lane)) {
+                if (ki >= slice_keys[slice]) {
                     continue;
                 }
                 const uint64_t p = DAYAN_RESOURCE_MASK(p_resource(slice, slot));
                 const uint64_t inputs = p | DAYAN_RESOURCE_MASK(v);
                 check(dayan_resource_wait(DAYAN_RESOURCE_MASK(pv_resource(slice, slot)), inputs, phases, 0));
-                __tx_mat_tcsr_write<MAT_M>(s.rows(block, slice) - 1);
                 const long base = s.uram + tile_offset(slice, slot);
-                __tx_mat_mm<0>(base + kTilePV, base + kTileScore, s.uram + kUramVt0 + (generation & 1) * kVtBytes);
+                const long first = visible[slice] - rows[slice] - ki * kBc;
+                const long step = Compact && (s.cfg->flags & kFlagCausal) && first >= 0 && first < kBc - 1 ? 16 : kBr;
+                for (long row = 0; row < rows[slice]; row += step) {
+                    const long count = min_long(step, rows[slice] - row);
+                    __tx_mat_tcsr_write<MAT_M>(count - 1);
+                    if constexpr (Compact) {
+                        __tx_mat_tcsr_write<MAT_K>(extent(first + row + count, kBc) - 1);
+                    }
+                    __tx_mat_mm<0>(s.uram + pv_offset(slice, slot) + row * output_stride(s.cfg->head_dim),
+                                  base + kTileScore + row * kScoreStride, s.uram + kUramVt0 + (generation & 1) * kVtBytes);
+                }
                 check(dayan_resource_produce_mat(pv_resource(slice, slot), 1, inputs));
                 phases ^= p;
                 if (++used == users) {
@@ -676,11 +788,38 @@ template <typename Format> static void calculate_pv(void * argument) {
     dayan_wait_mat();
 }
 
-template <bool First, bool Last> static inline void update_output(long base, long out) {
+template <bool First, bool Last> static inline void update_output(long base, long out, long pv, bool wide) {
     using namespace ggml_dayan_vec_detail;
-    constexpr long instructions = (First ? 2 : 6) + (Last ? 3 : 0);
+    if constexpr (Compact) {
+        if (wide) {
+            constexpr long instructions = (First ? 0 : 1) + (Last ? 1 : 0) + 4 * ((First ? 2 : 5) + (Last ? 1 : 0));
+            begin_vec_block(instructions);
+            if constexpr (!First) {
+                __tx_vec_lsu_u2v_broadcast32<1, 2>(base + kTileAlpha);
+            }
+            if constexpr (Last) {
+                __tx_vec_lsu_u2v_broadcast32<1, 2>(base + kTileL);
+            }
+            for (long part = 0; part < 4; ++part) {
+                __tx_vec_lsu_u2v<0, 0>(pv + part * kVecBytes);
+                if constexpr (!First) {
+                    __tx_vec_lsu_u2v<0, 0>(out + part * kVecBytes);
+                    __tx_vec_vv_fp32_mul<0, 0, Last ? 17 : 16, 0>();
+                    __tx_vec_vv_fp32_add<0, 2, 0, 0>();
+                }
+                if constexpr (Last) {
+                    __tx_vec_vv_fp32_mul<0, 0, 16, 0>();
+                }
+                __tx_vec_lsu_v2u<0, 0>(out + part * kVecBytes);
+            }
+            __asm__ volatile("" ::: "memory");
+            __tx_vec_tcsr_write<kVecControl>(vec_control(instructions));
+            return;
+        }
+    }
+    constexpr long instructions = (First ? 2 : 6) + (Last ? (Compact ? 2 : 3) : 0);
     begin_vec_block(instructions);
-    __tx_vec_lsu_u2v<0, 0>(base + kTilePV);
+    __tx_vec_lsu_u2v<0, 0>(pv);
     if constexpr (!First) {
         __tx_vec_lsu_u2v<1, 0>(out);
         __tx_vec_lsu_u2v_broadcast32<1, 2>(base + kTileAlpha);
@@ -689,7 +828,9 @@ template <bool First, bool Last> static inline void update_output(long base, lon
     }
     if constexpr (Last) {
         __tx_vec_lsu_u2v_broadcast32<1, 2>(base + kTileL);
-        __tx_vec_v_fp32_eru<1, 16, 1>();
+        if constexpr (!Compact) {
+            __tx_vec_v_fp32_eru<1, 16, 1>();
+        }
         __tx_vec_vv_fp32_mul<0, 0, 16, 0>();
     }
     __tx_vec_lsu_v2u<0, 0>(out);
@@ -770,19 +911,26 @@ static void output(void * argument) {
     using namespace ggml_dayan_vec_detail;
     const State & s = *(State *) argument;
     const long uram = (long) dayan_uram_base();
+    const bool wide = Compact && s.cfg->head_dim == 256;
     uint64_t phases = 0;
     uint64_t o_phases = 0;
     for (uint64_t block = 0; block < s.blocks; ++block) {
         if (block == 0 || s.split_kv) {
-            configure_vec_grid(1, s.cfg->head_dim / 64);
-            configure_vec_iterator<kVecV0Base>(0, 0, s.cfg->head_dim * 4, kVecBytes);
+            configure_vec_grid(1, wide ? 1 : s.cfg->head_dim / 64);
+            configure_vec_iterator<kVecV0Base>(0, 0, output_stride(s.cfg->head_dim), kVecBytes);
             configure_vec_iterator<kVecV2Base>(0, 0, 32, 0);
-            configure_lsu_rows<0>(s.cfg->head_dim * 4, s.cfg->head_dim * 4,
+            configure_lsu_rows<0>(s.cfg->head_dim * 4, output_stride(s.cfg->head_dim),
                                   (s.grouped_q ? 1 : s.cfg->q_heads) * s.cfg->head_dim * 4);
+            if constexpr (Compact) {
+                __tx_lsu_tcsr_write<LSU_URAMREADSWIZZLEMBS>(output_swizzle(s.cfg->head_dim));
+            }
         }
-        for (long ki = 0; ki < s.shared_keys(block); ++ki) {
+        const long shared_keys = s.shared_keys(block);
+        const long slice_keys[kSlices] = { s.keys(block, 0, s.lane), s.keys(block, 1, s.lane) };
+        const long slice_rows[kSlices] = { s.rows(block, 0), s.rows(block, 1) };
+        for (long ki = 0; ki < shared_keys; ++ki) {
             for (long slice = 0; slice < kSlices; ++slice) {
-                const long keys = s.keys(block, slice, s.lane);
+                const long keys = slice_keys[slice];
                 if (ki >= keys) {
                     continue;
                 }
@@ -793,18 +941,25 @@ static void output(void * argument) {
                 const uint64_t inputs = DAYAN_RESOURCE_MASK(pv_resource(slice, slot)) | DAYAN_RESOURCE_MASK(state_resource(slice, slot));
                 // Two version tokens serialize updates to the single O allocation.
                 check(dayan_resource_wait(current_o, inputs | previous_o, phases | (previous_o & ~o_phases), 0));
-                const long rows = s.rows(block, slice);
+                if constexpr (Compact) {
+                    if (block > 0 && ki == 0 && slice == 0) {
+                        // Finish prior stores before reusing either O buffer.
+                        dayan_wait_lsu();
+                    }
+                }
+                const long rows = slice_rows[slice];
                 const long base = uram + tile_offset(slice, slot);
                 const long out = uram + slice * kContextBytes + kCtxO;
+                const long pv = uram + pv_offset(slice, slot);
                 const bool last = ki + 1 == keys;
                 const bool normalize = last && !s.split_kv;
                 __tx_vec_tcsr_write<kVecDim2>(rows - 1);
                 if (ki == 0) {
-                    if (normalize) update_output<true, true>(base, out);
-                    else update_output<true, false>(base, out);
+                    if (normalize) update_output<true, true>(base, out, pv, wide);
+                    else update_output<true, false>(base, out, pv, wide);
                 } else {
-                    if (normalize) update_output<false, true>(base, out);
-                    else update_output<false, false>(base, out);
+                    if (normalize) update_output<false, true>(base, out, pv, wide);
+                    else update_output<false, false>(base, out, pv, wide);
                 }
                 const uint64_t merge_state = last && s.split_kv ? DAYAN_RESOURCE_MASK(state_resource(slice, slot)) : 0;
                 check(dayan_resource_produce_vec(o, 1, (inputs & ~merge_state) | previous_o));
@@ -821,7 +976,9 @@ static void output(void * argument) {
                         __tx_lsu_dma_u2d<0>(s.output_address(block, slice), out);
                     }
                     check(dayan_resource_consume_lsu(current_o | merge_state));
-                    dayan_wait_lsu();
+                    if constexpr (!Compact) {
+                        dayan_wait_lsu();
+                    }
                 }
             }
         }
@@ -867,7 +1024,7 @@ static int run(const DayanFlashAttentionConfig * cfg, const uint16_t * q, const 
     const uint32_t tasks           = dayan_task_dim(DAYAN_TASK_X);
     const uint32_t scale_magnitude = scale_bits & 0x7fffffffU;
     if (!q || !k || !v || !out || batch == 0 || q_heads == 0 || kv_heads == 0 || q_len == 0 || kv_len == 0 ||
-        (flags & ~kFlagCausal) != 0 || ((flags & kFlagCausal) == 0 && causal_offset != 0) ||
+        (flags & ~(kFlagCausal | (Compact ? kDayanFlashAttentionFp16P : 0U))) != 0 || ((flags & kFlagCausal) == 0 && causal_offset != 0) ||
         ((flags & kFlagCausal) != 0 && static_cast<uint64_t>(causal_offset) + q_len > kv_len) ||
         (scale_bits & 0x7f800000U) == 0x7f800000U || ((scale_bits & 0x80000000U) != 0 && scale_magnitude != 0) ||
         // The one-core instantiation also runs under the four-core task mode: the fused executor
