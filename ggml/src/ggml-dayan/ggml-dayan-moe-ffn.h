@@ -189,7 +189,7 @@ static int run(const DayanFfnConfig * config, const void * input, const void * i
                     for (int product = 0; product < (stage ? 1 : 2); ++product) {
                         const uint64_t b = s.local + l.b[buffer] + (first + product) * l.columns * l.b_stride;
                         const uint64_t c = s.local + l.c[product];
-                        __tx_mat_setptr<0>(0, as, s.local + l.bs[buffer] + (first + product) * l.columns * l.inner / 32);
+                        __tx_mat_setptr<0>(as, s.local + l.bs[buffer] + (first + product) * l.columns * l.inner / 32);
                         if (!step) { __tx_mat_mm<0>(c, a, b); }
                         else { __tx_mat_mma<0>(c, a, b); }
                     }

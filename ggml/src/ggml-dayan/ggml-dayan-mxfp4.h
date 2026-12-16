@@ -442,7 +442,7 @@ static inline void calculate_k_steps(const State & s, const Tile (&tiles)[2], co
                 for (int product = 0; product < shape.products; ++product) {
                     const uint64_t weight = s.b[slice] + product * slice_n * shape.input_stride;
                     const uint64_t c = s.c[c_slot] + product * M * c_stride;
-                    __tx_mat_setptr<0>(0, s.as[slot], s.bs[slice] + product * (shape.k / 128) * slice_n * 4);
+                    __tx_mat_setptr<0>(s.as[slot], s.bs[slice] + product * (shape.k / 128) * slice_n * 4);
                     if (step == 0) { __tx_mat_mm<0>(c, s.a[slot], weight); }
                     else { __tx_mat_mma<0>(c, s.a[slot], weight); }
                     if (step + 1 == s.kt && product + 1 == shape.products) {
