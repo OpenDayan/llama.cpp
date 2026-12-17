@@ -146,8 +146,10 @@ public:
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
 
         ggml_context * ctx;
-        ggml_tensor  * key_gate;
+        ggml_tensor  * k;
         ggml_tensor  * pooled;
+        int64_t        n_tok;
+        int64_t        n_embd;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;

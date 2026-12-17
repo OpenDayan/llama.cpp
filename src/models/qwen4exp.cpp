@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
+
+static ggml_backend_t qwen4exp_dayan_backend(ggml_backend_sched_t sched);
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -214,8 +217,23 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
+        const bool dayan = std::any_of(devices.begin(), devices.end(), [](const llama_device & device) {
+            return device.dev && std::strcmp(ggml_backend_dev_name(device.dev), "DAYAN") == 0;
+        });
+        const auto lazy_mode = ml.lazy.mode;
+        if (dayan) {
+            // Map this table even if Dayan does not support mapping its own weights.
+            ml.lazy.mode = LLAMA_LAZY_MODE_ON;
+        }
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
                                            { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+        ml.lazy.mode = lazy_mode;
+        if (dayan && !ml.no_alloc && !ml.lazy.has(per_layer_tok_embd)) {
+            throw std::runtime_error(format("%s requires a host mmap on Dayan", ple_name.c_str()));
+        }
+        if (dayan && per_layer_tok_embd->type != GGML_TYPE_F32 && !ggml_get_type_traits(per_layer_tok_embd->type)->to_float) {
+            throw std::runtime_error(format("%s cannot be read as F32 on Dayan", ple_name.c_str()));
+        }
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
@@ -386,6 +404,12 @@ llama_model_qwen4exp::graph::build_hc_mix(
         lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        if (!ggml_is_contiguous(lo)) {
+            lo = ggml_cont(ctx0, lo);
+        }
+        if (!ggml_is_contiguous(inject)) {
+            inject = ggml_cont(ctx0, inject);
+        }
         cb(inject, "hc_inject", il);
     } else {
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
@@ -482,7 +506,25 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, ple_emb);
     }
 
-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+    ggml_tensor * inpL = nullptr;
+    ggml_tensor * res_hc = nullptr;
+    if (ubatch.embd_state) {
+        auto inp_state = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
+        inp_state->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp_state->tokens);
+        ggml_build_forward_expand(gf, inp_state->tokens);
+        inp_state->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
+        ggml_set_input(inp_state->embd);
+        inp_state->h = build_inp_embd_state(inp_state.get(), hparams.n_embd_out());
+        inpL = inp_state->h;
+        res->add_input(std::move(inp_state));
+        res_hc = ggml_reshape_3d(ctx0, inpL, n_embd, hc, n_tokens);
+    } else {
+        inpL = build_inp_embd(model.tok_embd);
+        res_hc = ggml_repeat_4d(ctx0,
+                ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+                n_embd, hc, n_tokens, 1);
+    }
     cb(inpL, "model.input_embed", -1);
     ggml_build_forward_expand(gf, inpL);
 
@@ -496,17 +538,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // the wide residual starts as hc identical copies of the embedding
-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
-            n_embd, hc, n_tokens, 1);
+    // token input starts as hc identical copies; chained input preserves every stream
     cb(res_hc, "hc_init", -1);
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-            res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+            res->t_layer_inp[il] = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
@@ -718,6 +757,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
         int           layer) {
     // the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
+    if (!ggml_is_contiguous(gate)) {
+        gate = ggml_cont(ctx0, gate);
+    }
     ggml_tensor * gated = ggml_sigmoid(ctx0, gate);
 
     return ggml_mul(ctx0, normalized, gated);
@@ -733,6 +775,47 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+
+        const size_t pzero_size = ggml_nelements(qsa_pzero);
+        const size_t mask_size  = ggml_nelements(qsa_mask_all);
+        const size_t zeros_size = ggml_nelements(qsa_zeros);
+        const size_t dump_size  = ggml_nelements(qsa_dump);
+
+        std::vector<float> pzero(pzero_size, 0.0f);
+        std::vector<float> zeros(zeros_size, 0.0f);
+        std::vector<float> dump(dump_size);
+        for (uint32_t t = 0; t < qsa_dump->ne[1]; ++t) {
+            for (uint32_t i = 0; i < qsa_dump->ne[0]; ++i) {
+                dump[i + (size_t) qsa_dump->ne[0]*t] = (float) (n_kv + i);
+            }
+        }
+
+        ggml_backend_tensor_set(qsa_pzero, pzero.data(), 0, ggml_nbytes(qsa_pzero));
+        if (qsa_zeros->buffer) {
+            ggml_backend_tensor_set(qsa_zeros, zeros.data(), 0, ggml_nbytes(qsa_zeros));
+        }
+        if (qsa_dump->buffer) {
+            ggml_backend_tensor_set(qsa_dump, dump.data(), 0, ggml_nbytes(qsa_dump));
+        }
+        if (qsa_keep) {
+            if (qsa_keep->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> keep(ggml_nelements(qsa_keep), ggml_fp32_to_fp16(0.0f));
+                ggml_backend_tensor_set(qsa_keep, keep.data(), 0, ggml_nbytes(qsa_keep));
+            } else {
+                std::vector<float> keep(ggml_nelements(qsa_keep), 0.0f);
+                ggml_backend_tensor_set(qsa_keep, keep.data(), 0, ggml_nbytes(qsa_keep));
+            }
+        }
+        const float mask_value = -INFINITY;
+        if (qsa_mask_all->buffer) {
+            if (qsa_mask_all->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> mask(mask_size, ggml_fp32_to_fp16(mask_value));
+                ggml_backend_tensor_set(qsa_mask_all, mask.data(), 0, ggml_nbytes(qsa_mask_all));
+            } else {
+                std::vector<float> mask(mask_size, mask_value);
+                ggml_backend_tensor_set(qsa_mask_all, mask.data(), 0, ggml_nbytes(qsa_mask_all));
+            }
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -759,12 +842,17 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F32 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * qsa_pzero     = nullptr; // F32 [idx_dim, n_tokens]
+    ggml_tensor * qsa_keep      = nullptr; // F16/F32 [n_kv]
+    ggml_tensor * qsa_mask_all  = nullptr; // F16/F32 [1, n_kv + n_sel, n_tokens]
+    ggml_tensor * qsa_zeros     = nullptr; // F32 [1, n_sel, n_tokens]
+    ggml_tensor * qsa_dump      = nullptr; // F32 [n_sel, n_tokens]
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -785,7 +873,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
@@ -813,6 +901,27 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
+    const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    inp->qsa_pzero    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.indexer_head_size, n_tokens);
+    inp->qsa_mask_all = ggml_new_tensor_3d(ctx0, type_mask, 1, inp->n_kv + inp->n_sel, n_tokens);
+    inp->qsa_zeros    = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, inp->n_sel, n_tokens);
+    inp->qsa_dump     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, inp->n_sel, n_tokens);
+    if (cparams.fused_top_k_mask) {
+        inp->qsa_keep = ggml_new_tensor_1d(ctx0, type_mask, inp->n_kv);
+        ggml_set_input(inp->qsa_keep);
+    }
+    ggml_set_input(inp->qsa_pzero);
+    ggml_set_input(inp->qsa_mask_all);
+    ggml_set_input(inp->qsa_zeros);
+    ggml_set_input(inp->qsa_dump);
+    ggml_build_forward_expand(gf, inp->qsa_pzero);
+    ggml_build_forward_expand(gf, inp->qsa_mask_all);
+    ggml_build_forward_expand(gf, inp->qsa_zeros);
+    ggml_build_forward_expand(gf, inp->qsa_dump);
+    if (inp->qsa_keep) {
+        ggml_build_forward_expand(gf, inp->qsa_keep);
+    }
+
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
@@ -838,8 +947,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
 
-    ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
-    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
+    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, inp_kpool->qsa_pzero, 0), 2*idx_dim, 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
@@ -876,25 +984,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     q = build_rope(q, inp_pos, il);
     cb(q, "indexer_q", il);
 
-    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
-    // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim)
+    ggml_tensor * kq = ggml_mul_mat(ctx0,
+            ggml_reshape_2d(ctx0, pooled, idx_dim, n_pool),
+            ggml_reshape_2d(ctx0, q, idx_dim, n_idx_h*n_tokens));
+    kq = ggml_relu(ctx0, ggml_reshape_3d(ctx0, kq, n_pool, n_idx_h, n_tokens));
+
+    ggml_tensor * score = nullptr;
+    for (int64_t h = 0; h < n_idx_h; ++h) {
+        ggml_tensor * slice = ggml_view_2d(ctx0, kq, n_pool, n_tokens, kq->nb[2], h*kq->nb[1]);
+        score = score ? ggml_add(ctx0, score, slice) : ggml_cont(ctx0, slice);
+    }
+
+    score = ggml_scale(ctx0, score, 1.0f/sqrtf((float) idx_dim));
+    score = ggml_add(ctx0, score, inp_kpool->pool_mask);
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
-    // flash attention requires an f16 mask
-    const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
-
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
-        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        ggml_tensor * keep = inp_kpool->qsa_keep;
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
@@ -918,15 +1033,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // seeding from sel_idx ties the scatter storage lifetime to this layer
     const int64_t n_kv = inp_kpool->n_kv;
 
-    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
-    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
-    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
-    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
-
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, type_mask, n_sel, 1, 1, 1);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
-    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
+    ggml_tensor * mask_all = inp_kpool->qsa_mask_all;
+    ggml_tensor * zeros    = inp_kpool->qsa_zeros;
 
     // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and
     // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
@@ -940,8 +1048,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
     ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
 
-    // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source
-    ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
+    ggml_tensor * dump  = inp_kpool->qsa_dump;
     ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
     idx_f   = ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, idx_f, dump), live), dump);
     sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);
@@ -1004,7 +1111,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    const bool pack_dense = qwen4exp_dayan_backend(sched) != nullptr;
+    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il,
+                                     nullptr, nullptr, pack_dense);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
@@ -1136,6 +1245,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
 
+    if (!ggml_is_contiguous(beta)) {
+        beta = ggml_cont(ctx0, beta);
+    }
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
@@ -1294,10 +1406,12 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        const int64_t n_rows = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return embd ? embd->ne[1] == n_rows : rows->ne[0] == n_rows;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows = nullptr;
+    ggml_tensor * embd = nullptr;
 
     const llama_model & model;
 
@@ -1306,6 +1420,7 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<float> values;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1369,16 +1484,32 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
-
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
-        }
+    const ggml_tensor * ple = model.per_layer_tok_embd;
+    if (model.can_prefetch.count(ple)) {
+        llama_prefetch_rows(ple, idx.data(), idx.size());
     }
 
-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    if (!embd) {
+        ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+        return;
+    }
+
+    GGML_ASSERT(ple->data && ple->buffer && ggml_backend_buffer_is_host(ple->buffer));
+    const int64_t width = ple->ne[0];
+    const auto to_float = ggml_get_type_traits(ple->type)->to_float;
+    const auto * data = static_cast<const char *>(ple->data);
+    values.resize(idx.size()*width);
+    for (size_t i = 0; i < idx.size(); ++i) {
+        GGML_ASSERT(idx[i] >= 0 && idx[i] < ple->ne[1]);
+        const void * src = data + idx[i]*ple->nb[1];
+        float * dst = values.data() + i*width;
+        if (ple->type == GGML_TYPE_F32) {
+            std::memcpy(dst, src, width*sizeof(float));
+        } else {
+            to_float(src, dst, width);
+        }
+    }
+    ggml_backend_tensor_set(embd, values.data(), 0, ggml_nbytes(embd));
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1416,6 +1547,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     return conv_input;
 }
 
+static ggml_backend_t qwen4exp_dayan_backend(ggml_backend_sched_t sched) {
+    if (sched) {
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+            if (std::strcmp(ggml_backend_name(backend), "DAYAN") == 0) {
+                return backend;
+            }
+        }
+    }
+    return nullptr;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         const llama_memory_hybrid_idx_context * mctx_hyb) {
     const int64_t n_heads = hparams.ple_n_heads;
@@ -1423,13 +1566,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * emb;
+    if (auto * dayan = qwen4exp_dayan_backend(sched)) {
+        emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_name(emb, "ple_input");
+        ggml_set_input(emb);
+        ggml_backend_sched_set_tensor_backend(sched, emb, dayan);
+        ple_inp->embd = emb;
+    } else {
+        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->rows);
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, ple_inp->rows);
+    }
     res->add_input(std::move(ple_inp));
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }
@@ -1464,7 +1614,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     s = ggml_scale(ctx0, s, 1.0f / sqrtf((float) n_embd));
 
     ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, s), 1e-6f, INFINITY));
-    ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, ggml_sgn(ctx0, s), mag));
+    ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_div(ctx0, s, mag));
     cb(gate, "ple_gate", il);
 
     // [n_embd, 1, T] value broadcast across the hc streams, scaled by the gate
@@ -1498,15 +1648,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    ggml_tensor * wf = ggml_cast(ctx0, w, GGML_TYPE_F32);
+    ggml_tensor * y = nullptr;
+    for (int64_t k = 0; k < kern; ++k) {
+        ggml_tensor * x = ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                padded->nb[1], padded->nb[2], k*dil*padded->nb[0]);
+        ggml_tensor * wk = ggml_view_3d(ctx0, wf, 1, hc_dim, 1, wf->nb[2], 0, k*wf->nb[0]);
+        ggml_tensor * yk = ggml_mul(ctx0, x, wk);
+        y = y == nullptr ? yk : ggml_add(ctx0, y, yk);
+    }
+    ggml_tensor * conv_out = y;
 
     conv_out = ggml_silu(ctx0, conv_out);
+    conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, conv_out));
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 

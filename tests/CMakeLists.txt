@@ -371,6 +371,60 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
+if (GGML_DAYAN)
+    llama_build_and_test(test-dayan-topology.cpp)
+    target_include_directories(test-dayan-topology PRIVATE
+        "${CMAKE_SOURCE_DIR}/ggml/src/ggml-dayan"
+        "${DAYAN_INCLUDE_DIR}")
+    llama_build(test-dayan-matmul.cpp)
+    llama_build(test-dayan-mxfp4.cpp)
+    target_include_directories(test-dayan-mxfp4 PRIVATE "${CMAKE_SOURCE_DIR}/ggml/src/ggml-dayan")
+    llama_build(test-dayan-graph.cpp)
+    llama_build(test-dayan-flash-attention.cpp)
+    llama_build(test-dayan-gated-delta-net.cpp)
+    if (NOT GGML_BACKEND_DL)
+        llama_build(test-dayan-attention-pipeline.cpp)
+        target_include_directories(test-dayan-attention-pipeline PRIVATE
+            "${CMAKE_SOURCE_DIR}/ggml/src/ggml-dayan"
+            "${DAYAN_INCLUDE_DIR}")
+        llama_build(test-dayan-attention-projection.cpp)
+        target_include_directories(test-dayan-attention-projection PRIVATE
+            "${CMAKE_SOURCE_DIR}/ggml/src/ggml-dayan"
+            "${DAYAN_INCLUDE_DIR}")
+    endif()
+    llama_build(test-dayan-qwen35-dense.cpp)
+    llama_build(test-dayan-moe.cpp)
+    set(DAYAN_DISPATCH_TEST "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-dayan-moe-dispatch")
+    add_custom_command(
+        OUTPUT "${DAYAN_DISPATCH_TEST}"
+        COMMAND "${CMAKE_COMMAND}" -E env "DYCC_RUNTIME_LIBRARY=${DAYAN_RUNTIME_LIBRARY}"
+            "${DAYAN_DYCC}" -O2
+            "-I${CMAKE_SOURCE_DIR}/ggml/src/ggml-dayan"
+            -Xdevice "-I${CMAKE_SOURCE_DIR}/ggml/src/ggml-dayan/device_include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test-dayan-moe-dispatch.cpp" -o "${DAYAN_DISPATCH_TEST}"
+        DEPENDS test-dayan-moe-dispatch.cpp ggml-dayan
+        VERBATIM)
+    add_custom_target(test-dayan-moe-dispatch DEPENDS "${DAYAN_DISPATCH_TEST}")
+    set(DAYAN_DMA_TEST "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-dayan-dma")
+    add_custom_command(
+        OUTPUT "${DAYAN_DMA_TEST}"
+        COMMAND "${CMAKE_COMMAND}" -E env "DYCC_RUNTIME_LIBRARY=${DAYAN_RUNTIME_LIBRARY}"
+            "${DAYAN_DYCC}" -O2
+            "-I${CMAKE_SOURCE_DIR}/ggml/src/ggml-dayan"
+            -Xdevice "-I${CMAKE_SOURCE_DIR}/ggml/src/ggml-dayan/device_include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test-dayan-dma.cpp" -o "${DAYAN_DMA_TEST}"
+        DEPENDS test-dayan-dma.cpp ggml-dayan
+        VERBATIM)
+    add_custom_target(test-dayan-dma DEPENDS "${DAYAN_DMA_TEST}")
+    if (NOT GGML_BACKEND_DL AND GGML_CPU)
+        llama_build(test-dayan-sort.cpp)
+        target_include_directories(test-dayan-sort PRIVATE "${CMAKE_SOURCE_DIR}/tools/dayan-trace" "${CMAKE_SOURCE_DIR}/vendor")
+        llama_build_and_test(test-dayan-layer-compare.cpp)
+        target_include_directories(test-dayan-layer-compare PRIVATE "${CMAKE_SOURCE_DIR}/tools/dayan-trace" "${CMAKE_SOURCE_DIR}/vendor")
+    endif()
+    llama_build(test-dayan-hotspots.cpp)
+endif()
+
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)

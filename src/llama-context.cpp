@@ -118,6 +118,107 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+static bool llama_model_uses_dayan(const llama_model & model) {
+    for (const llama_device & device : model.devices) {
+        if (device.dev != nullptr && std::strcmp(ggml_backend_dev_name(device.dev), "DAYAN") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool llama_graph_node_is_metadata(const ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void llama_graph_assign_dayan(const llama_model & model, ggml_backend_sched_t sched, ggml_cgraph * gf) {
+    if (!llama_model_uses_dayan(model)) {
+        return;
+    }
+
+    ggml_backend_t dayan = nullptr;
+    for (int index = 0; index < ggml_backend_sched_get_n_backends(sched); ++index) {
+        ggml_backend_t     backend = ggml_backend_sched_get_backend(sched, index);
+        ggml_backend_dev_t device  = ggml_backend_get_device(backend);
+        if (device != nullptr && std::strcmp(ggml_backend_dev_name(device), "DAYAN") == 0) {
+            dayan = backend;
+            break;
+        }
+    }
+    if (dayan == nullptr) {
+        LLAMA_LOG_ERROR("%s: DAYAN model has no DAYAN backend\n", __func__);
+        return;
+    }
+
+    for (int index = 0; index < ggml_graph_n_nodes(gf); ++index) {
+        ggml_tensor * node = ggml_graph_node(gf, index);
+        if (!llama_graph_node_is_metadata(node) && ggml_backend_supports_op(dayan, node)) {
+            ggml_backend_sched_set_tensor_backend(sched, node, dayan);
+        }
+    }
+}
+
+static bool llama_graph_is_dayan_only(const llama_model & model, ggml_backend_sched_t sched, ggml_cgraph * gf) {
+    if (!llama_model_uses_dayan(model)) {
+        return true;
+    }
+
+    const int n_splits = ggml_backend_sched_get_n_splits(sched);
+    LLAMA_LOG_ERROR("%s: sched splits=%d graph nodes=%d\n", __func__, n_splits, gf ? ggml_graph_n_nodes(gf) : 0);
+    for (int index = 0; gf != nullptr && index < ggml_graph_n_nodes(gf); ++index) {
+        ggml_tensor * node = ggml_graph_node(gf, index);
+        if (llama_graph_node_is_metadata(node) || ggml_is_empty(node)) continue;
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, node);
+        ggml_backend_dev_t device = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+        if (device == nullptr || std::strcmp(ggml_backend_dev_name(device), "DAYAN") != 0) {
+            LLAMA_LOG_ERROR("%s: first non-DAYAN index=%d op=%s node=%s type=%s device=%s\n", __func__, index,
+                    ggml_op_desc(node), node->name, ggml_type_name(node->type),
+                    device != nullptr ? ggml_backend_dev_name(device) : "none");
+            break;
+        }
+    }
+    int compute_nodes = 0;
+    for (int index = 0; gf != nullptr && index < ggml_graph_n_nodes(gf); ++index) {
+        ggml_tensor * node = ggml_graph_node(gf, index);
+        if (llama_graph_node_is_metadata(node) || ggml_is_empty(node)) {
+            continue;
+        }
+
+        ++compute_nodes;
+        ggml_backend_t     backend = ggml_backend_sched_get_tensor_backend(sched, node);
+        ggml_backend_dev_t device  = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+        if (device == nullptr || std::strcmp(ggml_backend_dev_name(device), "DAYAN") != 0) {
+            LLAMA_LOG_ERROR("%s: node %d (%s, %s) is assigned to %s instead of DAYAN\n", __func__, index,
+                            ggml_op_desc(node), node->name,
+                            device != nullptr ? ggml_backend_dev_name(device) : "none");
+            return false;
+        }
+    }
+
+    for (int i = 0; i < n_splits; ++i) {
+        const char * name = ggml_backend_name(ggml_backend_sched_get_split_backend(sched, i));
+        if (std::strcmp(name, "DAYAN") != 0) {
+            LLAMA_LOG_ERROR("%s: split %d is on %s instead of DAYAN\n", __func__, i, name);
+            return false;
+        }
+    }
+    if (gf != nullptr) {
+        LLAMA_LOG_DEBUG("%s: verified %d compute nodes in %d DAYAN splits\n", __func__, compute_nodes, n_splits);
+    } else {
+        LLAMA_LOG_DEBUG("%s: verified %d DAYAN reserve splits\n", __func__, n_splits);
+    }
+    return true;
+}
+
 struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
@@ -473,13 +574,29 @@ llama_context::llama_context(
         // add ACCEL backends (such as BLAS)
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
-                ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-                if (backend == nullptr) {
-                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev)));
-                }
-                backends.emplace_back(backend);
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                continue;
             }
+
+            bool already_initialized = false;
+            for (const auto & model_dev : model.devices) {
+                if (model_dev.dev == dev) {
+                    already_initialized = true;
+                    break;
+                }
+            }
+            if (already_initialized) {
+                continue;
+            }
+            if (std::strcmp(ggml_backend_dev_name(dev), "DAYAN") == 0) {
+                continue;
+            }
+
+            ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+            if (backend == nullptr) {
+                throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev)));
+            }
+            backends.emplace_back(backend);
         }
 
         // add CPU backend
@@ -650,7 +767,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true, nullptr, true);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -1672,7 +1789,7 @@ bool llama_context::supports_state_row() const {
 
     // the rows replace the host state rows, so they must have the width the graph takes for those
     const ggml_tensor * src = cparams.ctx_state_src ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
-    if (src == nullptr || src->ne[0] != (int64_t) llama_batch_ext_select_n_embd_state(cparams.ctx_type, model.hparams)) {
+    if (src == nullptr || src->ne[0] != (int64_t) llama_batch_ext_select_n_embd_state(cparams.ctx_type, model.hparams, model.arch == LLM_ARCH_QWEN4EXP)) {
         return false;
     }
 
@@ -1709,6 +1826,15 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     }
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
+
+    if (sampler && llama_model_uses_dayan(model)) {
+        LLAMA_LOG_INFO("%s: keeping sampler for seq_id %d on CPU for DAYAN\n", __func__, (int) seq_id);
+        if (sampling.samplers.count(seq_id) > 0) {
+            sched_need_reserve = true;
+        }
+        sampling.samplers.erase(seq_id);
+        return false;
+    }
 
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         static bool warned = false;
@@ -1855,6 +1981,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
+
+        llama_graph_assign_dayan(model, sched.get(), gf);
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -2653,6 +2781,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_vocab    = vocab.n_tokens();
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
+    const auto n_embd_layer_inp = model.arch == LLM_ARCH_QWEN4EXP ? n_embd_out : n_embd;
 
     bool has_logits     = !cparams.embeddings || graph_has_logits;
     bool has_embd       = cparams.embeddings;
@@ -2680,7 +2809,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     for (bool enabled : cparams.embeddings_layer_inp) {
         if (enabled && !cparams.embeddings_layer_inp_dev) {
-            embd_layer_inp_float_count += (size_t) n_embd * n_batch;
+            embd_layer_inp_float_count += (size_t) n_embd_layer_inp * n_batch;
         }
     }
 
@@ -2752,7 +2881,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
-            embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
+            embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd_layer_inp * n_batch};
             offset += embd_layer_inp[il].size * sizeof(float);
         } else {
             embd_layer_inp[il] = buffer_view<float>{nullptr, 0};
@@ -2828,7 +2957,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         GGML_ASSERT(nfloats % n_tokens == 0);
 
         const size_t row_floats = nfloats / n_tokens;
-        GGML_ASSERT(row_floats == model.hparams.n_embd);
+        GGML_ASSERT(row_floats == (model.arch == LLM_ARCH_QWEN4EXP ? model.hparams.n_embd_out() : model.hparams.n_embd));
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
@@ -3023,7 +3152,8 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only, size_t * sizes, bool fused_probe) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3078,6 +3208,8 @@ ggml_cgraph * llama_context::graph_reserve(
         }
     }
 
+    llama_graph_assign_dayan(model, sched.get(), gf);
+
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
@@ -3088,6 +3220,10 @@ ggml_cgraph * llama_context::graph_reserve(
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);
         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+        return nullptr;
+    }
+
+    if (!fused_probe && !llama_graph_is_dayan_only(model, sched.get(), split_only ? gf : nullptr)) {
         return nullptr;
     }
 
@@ -3145,6 +3281,10 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    if (!llama_graph_is_dayan_only(model, sched.get(), gf)) {
+        return GGML_STATUS_FAILED;
+    }
+
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -4878,6 +5018,27 @@ struct ggml_cgraph * llama_graph_reserve(
         mctx = memory->init_full();
     }
     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
+}
+
+struct ggml_cgraph * llama_graph_reserve_split(
+        struct llama_context * ctx,
+        uint32_t n_tokens,
+        uint32_t n_seqs,
+        uint32_t n_outputs) {
+    auto memory = ctx->get_memory();
+    llama_memory_context_ptr mctx;
+    if (memory) {
+        mctx = memory->init_full();
+    }
+    return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get(), true);
+}
+
+const char * llama_graph_tensor_backend_name(
+        const struct llama_context * ctx,
+        const struct ggml_tensor * tensor) {
+    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(
+        ctx->get_sched(), const_cast<ggml_tensor *>(tensor));
+    return backend == nullptr ? nullptr : ggml_backend_name(backend);
 }
 
 // llama adapter API

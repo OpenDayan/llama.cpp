@@ -2147,6 +2147,26 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
     }
 
+    if (getenv("GGML_DAYAN_DEBUG_INPUT_ALLOC")) {
+        for (int i = 0; i < sched->graph.n_leafs; i++) {
+            const ggml_tensor * leaf = sched->graph.leafs[i];
+            if ((leaf->flags & GGML_TENSOR_FLAG_INPUT) && leaf->buffer == NULL) {
+                GGML_LOG_ERROR("%s: unallocated input leaf=%d name=%s ptr=%p backend=%d data=%p view_src=%p\n",
+                        __func__, i, leaf->name, (const void *) leaf, sched->leaf_backend_ids[i], leaf->data, (void *) leaf->view_src);
+            }
+        }
+        for (int i = 0; i < sched->n_splits; i++) {
+            const ggml_backend_sched_split * split = &sched->splits[i];
+            for (int j = 0; j < split->n_inputs; j++) {
+                ggml_tensor * input = split->inputs[j];
+                const ggml_tensor * copy = tensor_copy(input, split->backend_id, sched->cur_copy);
+                GGML_LOG_ERROR("%s: split=%d input=%d name=%s ptr=%p backend=%d buffer=%p data=%p copy=%p copy_buffer=%p copy_data=%p\n",
+                        __func__, i, j, input->name, (const void *) input, tensor_backend_id(input), (void *) input->buffer,
+                        input->data, (const void *) copy, copy ? (void *) copy->buffer : NULL, copy ? copy->data : NULL);
+            }
+        }
+    }
+
     return true;
 }
 
@@ -2600,6 +2620,11 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_splits;
+}
+
+ggml_backend_t ggml_backend_sched_get_split_backend(ggml_backend_sched_t sched, int split) {
+    GGML_ASSERT(sched && split >= 0 && split < sched->n_splits);
+    return sched->backends[sched->splits[split].backend_id];
 }
 
 int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {
