@@ -189,3 +189,17 @@ MEGA_GRAPH_BEGIN(Qwen35DenseMxfp4LinearInPlace, kDayanMegaQwen35DenseMxfp4Linear
 MEGA_GRAPH_END()
 #undef MEGA_RS_IN_PLACE
 #undef MEGA_MXFP4
+
+// HC supplies the mixed input and applies the residual outside the MoE block.
+#define MEGA_MOE_FFN_ONLY
+#define MEGA_FFN_FUSED
+MEGA_GRAPH_BEGIN(MoeFfnDecode, kDayanMegaMoeFfnDecode, true, false)
+#include "moe-ffn.inc"
+MEGA_GRAPH_END()
+#undef MEGA_FFN_FUSED
+#define MEGA_MOE_SUM
+MEGA_GRAPH_BEGIN(MoeFfnSum, kDayanMegaMoeFfnSum, true, false)
+#include "moe-ffn.inc"
+MEGA_GRAPH_END()
+#undef MEGA_MOE_SUM
+#undef MEGA_MOE_FFN_ONLY

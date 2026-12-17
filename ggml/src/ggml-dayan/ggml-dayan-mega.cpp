@@ -1339,9 +1339,24 @@ static bool ggml_backend_dayan_mega_match(const ggml_backend_dayan_mega_graph & 
     return true;
 }
 
+static bool ggml_backend_dayan_mega_hc_boundary(const ggml_backend_dayan_mega_context & ctx, size_t begin, size_t end) {
+    const auto & slots = ctx.slots;
+    if (begin == 0 || end >= slots.size() || slots[begin - 1].kind != ggml_backend_dayan_slot_kind::scale ||
+        slots[end].kind != ggml_backend_dayan_slot_kind::repeat) {
+        return false;
+    }
+    const auto * mixed   = slots[begin - 1].nodes[0];
+    const auto * router  = slots[begin].nodes[0];
+    const auto * combine = slots[end - 1].nodes[0];
+    const auto * repeat  = slots[end].nodes[0];
+    return mixed && router && router->src[1] == mixed && combine && repeat && repeat->ne[1] > 1 &&
+           repeat->src[0] && repeat->src[0]->op == GGML_OP_RESHAPE && repeat->src[0]->src[0] == combine;
+}
+
 static bool ggml_backend_dayan_mega_workspace(const ggml_backend_dayan_mega_runtime & runtime,
                                              const ggml_backend_dayan_mega_graph & graph,
                                              ggml_backend_dayan_mega_context & ctx) {
+    const ggml_tensor * selected = nullptr;
     ctx.workspace_bytes = graph.moe ? 64 : 0;
     for (size_t index = 0; index < graph.step_count; ++index) {
         const auto kind = graph.steps[index].kind;
@@ -1363,10 +1378,12 @@ static bool ggml_backend_dayan_mega_workspace(const ggml_backend_dayan_mega_runt
         const ggml_tensor * node = slot.nodes[0];
         const ggml_tensor * output = glu ? slot.nodes[3] : node;
         if (node == nullptr || node->src[0] == nullptr || node->src[2] == nullptr || output == nullptr ||
-            node->src[2]->ne[0] != 8 ||
+            node->src[2]->ne[0] != 8 || (selected && selected != node->src[2]) ||
             (glu && (slot.nodes[1] == nullptr || slot.nodes[1]->src[2] != node->src[2]))) {
             return false;
         }
+        // Gate/up and down use the same dispatch table.
+        selected = node->src[2];
         const uint64_t tokens = node->src[2]->ne[1];
         const uint64_t used = node->src[2]->ne[0];
         if (tokens > 1) {
@@ -1418,6 +1435,10 @@ ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
             }
             continue;
         }
+        if (ggml_backend_dayan_mega_is_moe_ffn(graph.id) &&
+            (!runtime.single_core || !ggml_backend_dayan_mega_hc_boundary(ctx, begin, end))) {
+            continue;
+        }
         if (!ggml_backend_dayan_mega_workspace(runtime, graph, ctx)) {
             continue;
         }
@@ -1459,7 +1480,8 @@ ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
             roots[index] = parameters.root(index);
         }
         const int status = runtime.launch(runtime.context, graph.id, parameters.data().data(), parameters.data().size(), roots);
-        return { status, end, true };
+        const bool borrowed = graph.steps[graph.step_count - 1].mode == ggml_backend_dayan_mega_slot_mode::borrow;
+        return { status, end, true, borrowed };
     }
     return { 0, begin, false };
 }

@@ -1646,21 +1646,35 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 
+    // Keep the cache time-major. On Dayan, cast and multiply contiguous channel rows instead of short strided taps.
+    const bool channels_first = n_seqs == 1 && qwen4exp_dayan_backend(sched);
     ggml_tensor * w = model.layers[il].ple_conv1d;
+    if (channels_first) {
+        padded = ggml_cont(ctx0, ggml_transpose(ctx0, padded));
+        w = ggml_transpose(ctx0, ggml_reshape_2d(ctx0, w, kern, hc_dim));
+    }
 
     ggml_tensor * wf = ggml_cast(ctx0, w, GGML_TYPE_F32);
     ggml_tensor * y = nullptr;
     for (int64_t k = 0; k < kern; ++k) {
-        ggml_tensor * x = ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
-                padded->nb[1], padded->nb[2], k*dil*padded->nb[0]);
-        ggml_tensor * wk = ggml_view_3d(ctx0, wf, 1, hc_dim, 1, wf->nb[2], 0, k*wf->nb[0]);
+        ggml_tensor * x;
+        ggml_tensor * wk;
+        if (channels_first) {
+            x  = ggml_view_2d(ctx0, padded, hc_dim, n_seq_tokens, padded->nb[1], k*dil*padded->nb[1]);
+            wk = ggml_view_1d(ctx0, wf, hc_dim, k*wf->nb[1]);
+        } else {
+            x  = ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs, padded->nb[1], padded->nb[2], k*dil*padded->nb[0]);
+            wk = ggml_view_3d(ctx0, wf, 1, hc_dim, 1, wf->nb[2], 0, k*wf->nb[0]);
+        }
         ggml_tensor * yk = ggml_mul(ctx0, x, wk);
         y = y == nullptr ? yk : ggml_add(ctx0, y, yk);
     }
     ggml_tensor * conv_out = y;
 
     conv_out = ggml_silu(ctx0, conv_out);
-    conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, conv_out));
+    if (!channels_first) {
+        conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, conv_out));
+    }
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 

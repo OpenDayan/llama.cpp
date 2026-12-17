@@ -10,6 +10,7 @@ Use this map to load only the source needed for a task. Search by symbol because
 | Dayan graph assignment | `src/llama-context.cpp`: `llama_graph_assign_dayan()` |
 | No-fallback validation | `src/llama-context.cpp`: `llama_graph_is_dayan_only()` |
 | Qwen3.5 graph | `src/models/qwen35.cpp`: graph constructor and `build_layer_*()` methods |
+| Qwen4 PLE cache and single-sequence layout | `src/models/qwen4exp.cpp`: `build_conv_state_at()`, `build_ple()` |
 | Public backend declarations | `ggml/include/ggml-dayan.h` |
 
 ## Backend Host code
@@ -36,6 +37,7 @@ Use this map to load only the source needed for a task. Search by symbol because
 | Lifetime dependencies | `ggml-dayan-graph.cpp`: `ggml_backend_dayan_preserve_norm_pipeline_inputs()` |
 | Graph mutation | `ggml-dayan-graph.cpp`: `ggml_backend_dayan_graph_rewrite()` |
 | Slot fusion | `ggml-dayan-graph.cpp`: `ggml_backend_dayan_compile_graph()` |
+| Qwen3.6 whole-layer and Qwen4 HC-local MoE | `mega-graph/qwen35.inc`, `mega-graph/moe-ffn.inc`, `ggml-dayan-mega.cpp`: `ggml_backend_dayan_mega_hc_boundary()`, `MoeFfnDecode`, `MoeFfnSum` |
 
 ## Kernel ABI and entries
 
@@ -60,6 +62,8 @@ Use this map to load only the source needed for a task. Search by symbol because
 | MatMul and fused GLU | `ggml-dayan-matmul.h` |
 | Copy, rows, repeat, set | `ggml-dayan-memory.h` |
 | MoE routing helpers | `ggml-dayan-moe.h` |
+| Native W4A4 grouped experts | `ggml-dayan-moe.h`: `run_moe_sort()`, `run_mul_mat_id_mxfp4_grouped()`; `ggml-dayan-mxfp4.h`: `run_grouped()` |
+| MXFP4 MoE Q8 activation packing | `ggml-dayan-moe.h`: `pack_mxfp4_moe_q8_activation()`, `moe_q8_round()`, `moe_q8_plane()` |
 | RMSNorm, norm, group norm, pipeline | `ggml-dayan-normalization.h` |
 | RoPE and MRoPE | `ggml-dayan-rope.h` |
 | Softmax | `ggml-dayan-softmax.h` |

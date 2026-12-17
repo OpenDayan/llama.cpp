@@ -19,8 +19,10 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+#ifndef MEGA_MOE_FFN_ONLY
 MEGA_STEP(ffn_norm, norm_pipeline, norm_pipeline, 1, required,
           pack(norm, at(ffn_norm), true))
+#endif
 MEGA_STEP(router, mul_mat, matmul_tf32, 1, required,
           pack(tf32, at(router)))
 MEGA_STEP(probs, softmax, softmax, 1, required,
@@ -120,5 +122,7 @@ MEGA_STEP(shared_gate, elementwise_mul, multiply, 1, required,
           pack(binary, at(shared_gate)))
 MEGA_STEP(combine, residual_add, add, 1, required,
           pack(binary, at(combine)))
+#ifndef MEGA_MOE_FFN_ONLY
 MEGA_STEP(residual, norm_pipeline, residual_add, 0, borrow,
           pack(residual, at(residual), GGML_TYPE_F32))
+#endif

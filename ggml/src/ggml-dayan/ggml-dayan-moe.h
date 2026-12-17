@@ -748,65 +748,159 @@ static int run_mul_mat_id_mxfp4_grouped(const DayanMxfp4MoeConfig * config, cons
     return dayan_cluster_sync();
 }
 
+// Each half of a VEC register holds one independent Q8_0 block.
+static int moe_q8_round(uint64_t data, uint64_t params, uint32_t elements) {
+    using ggml_dayan_vec_detail::f32_bits;
+    begin_vec_block(19);
+    __tx_vec_lsu_u2v<0, 0>(data);
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(0x7fffffffU);
+    __tx_vec_vv_int32_bitwise<0, 0, 16, 8>();
+    // Compare the magnitude bits so that invalid inputs also reach the range check.
+    for (long d = 16; d; d /= 2) {
+        __tx_vec_shuffle_xor<1, 0>(d);
+        __tx_vec_vv_int32_cmp<0, 16, 0, 0b100>();
+        __tx_vec_vv_mux2<0, 0, 16, 0>();
+    }
+    __tx_vec_lsu_v2u<0, 0>(params);
+    start_vec_block(19);
+    dayan_wait_vec();
+
+    // Keep the two FP32 divisions and FP16 scale rounding exact, including subnormals.
+    volatile float * scales = (volatile float *) params;
+    for (uint32_t j = 0; j < elements; j += 32) {
+        const float peak = scales[j];
+        if (!(peak <= 65504.0f * 127.0f)) { return -22; }
+        const float d = peak / 127.0f;
+        const uint32_t bits = f32_bits(d);
+        const float step = d < 0x1p-14f ? (d + 0.5f) - 0.5f :
+            __builtin_bit_cast(float, (bits + 0xfff + ((bits >> 13) & 1)) & ~0x1fffU);
+        scales[j] = step ? 127.0f / peak : 0.0f;
+        scales[j + 16] = step;
+    }
+
+    begin_vec_block(13);
+    __tx_vec_lsu_u2v<0, 0>(data);
+    __tx_vec_lsu_g2s<0>((long) 0xffffffff00000000ULL);
+    __tx_vec_lsu_u2v_broadcast32<1, 0>(params);
+    __tx_vec_lsu_u2v_broadcast32<1, 0>(params + 128);
+    __tx_vec_vv_mux2<1, 17, 16, 0>();
+    __tx_vec_vv_fp32_mul<0, 0, 16, 0>();
+    __tx_vec_cvt_s32_fp32<0, 0, 0>();
+    __tx_vec_cvt_fp32_int32<0, 0, 0>();
+    __tx_vec_lsu_u2v_broadcast32<1, 0>(params + 64);
+    __tx_vec_lsu_u2v_broadcast32<1, 0>(params + 192);
+    __tx_vec_vv_mux2<1, 17, 16, 0>();
+    __tx_vec_vv_fp32_mul<0, 0, 16, 0>();
+    __tx_vec_lsu_v2u<0, 0>(data);
+    start_vec_block(13);
+    dayan_wait_vec();
+    return 0;
+}
+
+static void moe_q8_plane(uint64_t data, uint64_t scales, uint64_t packed, bool last) {
+    const long instructions = last ? 52 : 65;
+    begin_vec_block(instructions);
+    __tx_vec_lsu_u2v<0, 0>(data);
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(0x7fffffffU);
+    __tx_vec_vv_int32_bitwise<0, 0, 16, 8>();
+    for (long d = 16; d; d /= 2) {
+        __tx_vec_shuffle_xor<1, 0>(d);
+        __tx_vec_vv_fp32_max<0, 0, 16, 0>();
+    }
+    // E8M0: subtract two from the exponent and round up only above 1.5 times the base.
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(0x01800000);
+    __tx_vec_vv_fp32_max<0, 0, 16, 0>();
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(0x003fffff - (2 << 23));
+    __tx_vec_vv_int32_add<0, 0, 16>();
+    __tx_vec_v_int32_srl<0, 0, 23>();
+    __tx_vec_lsu_v2u<0, 0>(scales);
+    __tx_vec_v_int32_sll<1, 0, 23>();
+    // Zero blocks store exponent 1. Keep the 0.25 threshold normal for the bit comparisons below.
+    __tx_vec_vv_fp32_max<1, 16, 18, 0>();
+
+    // Above one scale unit the E2M1 midpoints are 1 << 22 apart in FP32 bits.
+    __tx_vec_vv_int32_sub<0, 8, 16>();
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(0xa00000);
+    __tx_vec_vv_int32_add<0, 0, 16>();
+    __tx_vec_v_int32_srl<0, 0, 22>();
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(0);
+    __tx_vec_vv_int32_cmp<2, 16, 0, 0b100>();
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(2);
+    __tx_vec_vv_mux2<0, 0, 16, 0>();
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(-0x400000); // 0.75
+    __tx_vec_vv_int32_cmp<3, 16, 0, 0b100>();
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(1);
+    __tx_vec_vv_mux2<0, 0, 16, 0>();
+    __tx_vec_lsu_g2v_broadcast32<1, 2>(-0x1000000); // 0.25
+    __tx_vec_vv_int32_cmp<4, 16, 0, 0b100>();
+    __tx_vec_vv_mux2<0, 0, 20, 0>();
+    __tx_vec_lsu_u2v<1, 0>(data);
+    __tx_vec_v_int32_srl<1, 16, 31>();
+    __tx_vec_v_int32_sll<1, 16, 3>();
+    __tx_vec_vv_int32_bitwise<1, 0, 16, 14>();
+    if (!last) {
+        // Q1 holds the nibble, sign, input and scale. Decode twice the magnitude and subtract the signed value.
+        __tx_vec_v_int32_sll<0, 0, 2>();
+        __tx_vec_lsu_g2v_broadcast32<0, 2>(0xc8643210U);
+        __tx_vec_vv_int32_srl<0, 0, 1>();
+        __tx_vec_lsu_g2v_broadcast32<0, 2>(15);
+        __tx_vec_vv_int32_bitwise<0, 1, 0, 8>();
+        __tx_vec_cvt_fp32_int32<0, 0, 0>();
+        __tx_vec_v_int32_sll<0, 18, 31>();
+        __tx_vec_vv_int32_bitwise<0, 0, 1, 14>();
+        __tx_vec_lsu_g2v_broadcast32<0, 2>(1 << 23);
+        __tx_vec_vv_int32_sub<0, 26, 0>();
+        __tx_vec_vv_fp32_mul<0, 0, 2, 0>();
+        __tx_vec_vv_fp32_sub<0, 19, 0, 0>();
+        __tx_vec_lsu_v2u<0, 0>(data);
+    }
+    __tx_vec_shuffle_xor<0, 16>(1);
+    __tx_vec_v_int32_sll<0, 0, 4>();
+    __tx_vec_vv_int32_bitwise<0, 0, 16, 14>();
+    __tx_vec_shuffle_xor<1, 0>(2);
+    __tx_vec_v_int32_sll<1, 16, 8>();
+    __tx_vec_vv_int32_bitwise<0, 0, 16, 14>();
+    __tx_vec_shuffle_xor<1, 0>(4);
+    __tx_vec_v_int32_sll<1, 16, 16>();
+    __tx_vec_vv_int32_bitwise<0, 0, 16, 14>();
+    __tx_vec_shuffle_compress<0, 0>(0x02);
+    __tx_vec_lsu_g2s<0>(0xff);
+    __tx_vec_lsu_v2u_mask<0, 3, 0>(packed);
+    start_vec_block(instructions);
+    dayan_wait_vec();
+}
+
 // Encode the Q8_0 activation as a sum of MXFP4 rows for the native MAT path.
 static int pack_mxfp4_moe_q8_activation(const float * input, uint8_t * workspace, const DayanMxfp4Layout & layout) {
-    using ggml_dayan_vec_detail::f32_bits;
-    constexpr float values[] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    constexpr float mid[] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
+    constexpr uint32_t tile = 8192;
+    const uint64_t data = (uintptr_t) dayan_uram_base();
+    const uint64_t scales = data + tile * sizeof(float);
+    const uint64_t packed = scales + tile * sizeof(float);
+    if (!data || packed + tile / 2 - data > dayan_uram_size() || !memory_stride_fits(layout.scale_stride)) { return -22; }
     const uint64_t stride = dayan_mxfp4_moe_activation_stride(layout);
-    dayan_cache_invalidate(input, layout.rows * layout.columns * sizeof(float));
-    for (uint64_t row = 0; row < layout.rows; ++row) {
-        for (uint64_t b = 0; b < layout.columns / 32; ++b) {
-            const float * src = input + row * layout.columns + b * 32;
-            float peak = 0.0f;
-            for (int j = 0; j < 32; ++j) {
-                const float a = __builtin_fabsf(src[j]);
-                if (!(a <= 65504.0f * 127.0f)) { return -22; }
-                if (a > peak) { peak = a; }
-            }
-            const float d = peak / 127.0f;
-            const uint32_t bits = f32_bits(d);
-            // Round the Q8_0 scale to FP16, including the subnormal range.
-            const float step = d < 0x1p-14f ? (d + 0.5f) - 0.5f :
-                __builtin_bit_cast(float, (bits + 0xfff + ((bits >> 13) & 1)) & ~0x1fffU);
-            const float inv = step ? 127.0f / peak : 0.0f;
-            float residual[32];
-            for (int j = 0; j < 32; ++j) {
-                const float x = src[j] * inv;
-                const int q = (int) x;
-                const float rem = x - q;
-                residual[j] = step * (q + (rem > 0.5f || (rem == 0.5f && (q & 1))) -
-                                          (rem < -0.5f || (rem == -0.5f && (q & 1))));
-            }
+    const uint32_t width = layout.columns < tile ? layout.columns : tile;
+    for (uint64_t row = 0; row < layout.rows; row += tile / width) {
+        const uint32_t rows = layout.rows - row < tile / width ? layout.rows - row : tile / width;
+        for (uint64_t col = 0; col < layout.columns; col += width) {
+            const uint32_t cols = layout.columns - col < width ? layout.columns - col : width;
+            const uint32_t elements = rows * cols;
+            memory_load_bytes(data, input + row * layout.columns + col, elements * sizeof(float));
+            configure_vec_grid(elements / 64);
+            configure_vec_iterator<kVecV0Base>(0, 0, 256, 0);
+            configure_vec_iterator<kVecV2Base>(0, 0, 0, 0);
+            configure_vec_iterator<kVecV3Base>(0, 0, 32, 0);
+            const int status = moe_q8_round(data, scales, elements);
+            if (status < 0) { return status; }
             for (int part = 0; part < kDayanMxfp4MoeActivationParts; ++part) {
-                peak = 0.0f;
-                for (const float x : residual) {
-                    const float a = __builtin_fabsf(x);
-                    if (a > peak) { peak = a; }
-                }
-                uint32_t exponent = f32_bits(peak) >> 23;
-                exponent = exponent > 2 ? exponent - 2 : 1;
-                float scale = __builtin_bit_cast(float, exponent << 23);
-                if (peak > scale * 6.0f) { ++exponent; scale *= 2.0f; }
-                const float reciprocal = peak ? 1.0f / scale : 0.0f;
+                moe_q8_plane(data, scales, packed, part + 1 == kDayanMxfp4MoeActivationParts);
                 uint8_t * plane = workspace + part * stride;
-                plane[layout.scale_offset + layout.scale_index(row, b)] = exponent;
-                uint8_t * payload = plane + row * layout.row_stride + b * 16;
-                for (int j = 0; j < 32; ++j) {
-                    const float x = residual[j];
-                    const float magnitude = __builtin_fabsf(x) * reciprocal;
-                    int code = 0;
-                    while (code < 7 && magnitude >= mid[code]) { ++code; }
-                    const bool neg = x < 0.0f;
-                    residual[j] -= (neg ? -values[code] : values[code]) * scale;
-                    const uint8_t nibble = code | (neg ? 8 : 0);
-                    if (j % 2) { payload[j / 2] |= nibble << 4; }
-                    else { payload[j / 2] = nibble; }
-                }
+                memory_store_bytes(plane + row * layout.row_stride + col / 2, packed, elements / 2);
+                configure_memory_lsu_3d<1>(4, 128, 1, cols / 128, 512, layout.scale_stride, rows, cols * 4, 4, 1, 1);
+                __tx_lsu_dma_u2d<1>((long) (plane + layout.scale_offset + layout.scale_index(row, col / 32)), scales);
+                dayan_wait_lsu();
             }
         }
     }
-    dayan_cache_flush(workspace, stride * kDayanMxfp4MoeActivationParts);
     return 0;
 }
 

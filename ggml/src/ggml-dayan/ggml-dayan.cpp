@@ -3671,6 +3671,7 @@ static int ggml_backend_dayan_mega_launch(void * context,
         ggml_backend_dayan_init_launch_attrs(
             ctx, tag && tag[0] ? tag :
                  graph == kDayanMegaQwen2DenseBf16Ffn || graph == kDayanMegaQwen2DenseBf16 ? "qwen2-mega" :
+                 ggml_backend_dayan_mega_is_moe_ffn(graph) ? "moe-ffn" :
                  kind.linear ? "q35-linear" : "q35-full-mega", &attrs);
         attrs.config = ctx->device->topology.launch(true);
         const auto launch = ctx->device->topology.cores == 1 ? qwen35_mega_1c : kind.moe ? qwen35_moe_mega : qwen35_dense_mega;
@@ -3758,11 +3759,11 @@ static enum ggml_status ggml_backend_dayan_graph_compute(ggml_backend_t backend,
             ++ggml_backend_dayan_mega_launch_count;
             status = mega.status;
             if (status < 0) {
-                GGML_LOG_ERROR("%s: slots %zu..%zu failed in Qwen3.5 mega executor with status %d\n", __func__,
+                GGML_LOG_ERROR("%s: slots %zu..%zu failed in mega executor with status %d\n", __func__,
                                slot_index, mega.end, status);
                 break;
             }
-            split_boundary = true;
+            split_boundary = mega.borrowed_residual;
             slot_index     = mega.end - 1;
             continue;
         }

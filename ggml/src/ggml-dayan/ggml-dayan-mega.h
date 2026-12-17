@@ -46,7 +46,12 @@ struct ggml_backend_dayan_mega_result {
     int    status;
     size_t end;
     bool   launched;
+    bool   borrowed_residual = false;
 };
+
+inline bool ggml_backend_dayan_mega_is_moe_ffn(uint16_t id) {
+    return id == kDayanMegaMoeFfnDecode || id == kDayanMegaMoeFfnSum;
+}
 
 ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
     const ggml_backend_dayan_mega_runtime &            runtime,
