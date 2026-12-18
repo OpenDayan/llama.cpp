@@ -736,6 +736,51 @@ static bool ggml_backend_dayan_mega_add_copy(ggml_backend_dayan_mega_parameters 
     return parameters->add<mega::copy>(config, source, output);
 }
 
+// Contiguous views need no CONT slot. Keep the device parameter count fixed.
+static bool ggml_backend_dayan_mega_add_noop_copy(ggml_backend_dayan_mega_parameters * parameters,
+                                                   const ggml_backend_dayan_graph_slot & next) {
+    return parameters->add<mega::copy>(DayanCopyConfig{}, next.nodes[0], next.nodes[0]);
+}
+
+static bool ggml_backend_dayan_mega_add_concat(ggml_backend_dayan_mega_parameters * parameters,
+                                                const ggml_backend_dayan_graph_slot & slot) {
+    ggml_tensor * output = slot.nodes[0];
+    if (!output || output->type != GGML_TYPE_F32 || !output->src[0] || !output->src[1]) {
+        return false;
+    }
+    const ggml_tensor * left  = output->src[0];
+    const ggml_tensor * right = output->src[1];
+    DayanConcatConfig config = {};
+    config.axis = (uint32_t) ggml_get_op_params_i32(output, 0);
+    config.type = kDayanDataTypeF32;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        config.left_ne[d]   = (uint32_t) left->ne[d];
+        config.right_ne[d]  = (uint32_t) right->ne[d];
+        config.output_ne[d] = (uint32_t) output->ne[d];
+        config.left_nb[d]   = left->nb[d];
+        config.right_nb[d]  = right->nb[d];
+        config.output_nb[d] = output->nb[d];
+    }
+    return parameters->add<mega::concat>(config, left, right, output);
+}
+
+static bool ggml_backend_dayan_mega_add_repeat(ggml_backend_dayan_mega_parameters * parameters,
+                                                const ggml_backend_dayan_graph_slot & slot) {
+    const ggml_tensor * output = slot.nodes[0];
+    const ggml_tensor * input = output != nullptr ? output->src[0] : nullptr;
+    if (input == nullptr || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(input) || !ggml_is_contiguous(output) || !ggml_can_repeat(input, output)) {
+        return false;
+    }
+    DayanRepeatConfig config = {};
+    config.type = kDayanDataTypeF32;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        config.source_ne[i] = (uint32_t) input->ne[i];
+        config.output_ne[i] = (uint32_t) output->ne[i];
+    }
+    return parameters->add<mega::repeat>(config, input, output);
+}
+
 static bool ggml_backend_dayan_mega_add_state_copy(ggml_backend_dayan_mega_parameters * parameters,
                                                     const ggml_backend_dayan_graph_slot & slot,
                                                     const ggml_tensor * rows, const ggml_tensor * state) {
@@ -748,23 +793,29 @@ static bool ggml_backend_dayan_mega_add_state_copy(ggml_backend_dayan_mega_param
            ggml_backend_dayan_mega_add_copy(parameters, slot);
 }
 
-static bool ggml_backend_dayan_mega_add_ssm_conv_split(ggml_backend_dayan_mega_parameters * parameters,
-                                                        const ggml_backend_dayan_graph_slot & slot) {
+static bool ggml_backend_dayan_mega_add_ssm_conv(ggml_backend_dayan_mega_parameters * parameters,
+                                                  const ggml_backend_dayan_graph_slot & slot, bool split) {
     const ggml_tensor * conv = slot.nodes[0];
     ggml_tensor * concat = slot.nodes[2];
     ggml_tensor * copy = slot.nodes[3];
     ggml_tensor * output = slot.nodes[1];
-    if (slot.kind != ggml_backend_dayan_slot_kind::ssm_conv_silu || concat == nullptr || copy == nullptr) {
+    if (slot.kind != ggml_backend_dayan_slot_kind::ssm_conv_silu || !conv || !output ||
+        (concat != nullptr) != split || (copy != nullptr) != split) {
         return false;
     }
+    const auto * input = split ? concat : conv->src[0];
     DayanSSMConvConfig config = {
-        (uint32_t) concat->ne[0], (uint32_t) concat->ne[1], (uint32_t) output->ne[1],
-        (uint32_t) concat->ne[2], (uint32_t) conv->src[1]->ne[0], kDayanSSMConvFlagSilu, 0, 0,
+        (uint32_t) input->ne[0], (uint32_t) input->ne[1], (uint32_t) output->ne[1],
+        (uint32_t) input->ne[2], (uint32_t) conv->src[1]->ne[0], kDayanSSMConvFlagSilu, 0, 0,
+        ggml_backend_dayan_ssm_qkv_stride(slot),
     };
     const float neg_log2e = -1.4426950408889634f;
     const float one = 1.0f;
     std::memcpy(&config.neg_log2e_bits, &neg_log2e, sizeof(neg_log2e));
     std::memcpy(&config.one_bits, &one, sizeof(one));
+    if (!split) {
+        return parameters->add<mega::ssm_conv>(config, input, conv->src[1], output);
+    }
     return parameters->add<mega::ssm_conv_split>(config, concat->src[0], conv->src[1], output, concat->src[1], copy);
 }
 
@@ -797,7 +848,7 @@ static bool ggml_backend_dayan_mega_add_binary(ggml_backend_dayan_mega_parameter
         left = right;
         right = swap;
     }
-    if (!ggml_are_same_shape(output, left)) {
+    if (left->type != GGML_TYPE_F32 || right->type != GGML_TYPE_F32 || !ggml_are_same_shape(output, left)) {
         return false;
     }
     if (left->nb[0] != sizeof(float) || right->nb[0] != sizeof(float)) { return false; }
@@ -816,6 +867,14 @@ static bool ggml_backend_dayan_mega_add_binary(ggml_backend_dayan_mega_parameter
     }
     if (config.right_ne[0] != config.ne[0] && (64U % config.right_ne[0]) != 0U) {
         return false;
+    }
+    // Treat contiguous per-stream gamma as one broadcast row across tokens.
+    const uint64_t width = (uint64_t) config.ne[0] * config.ne[1];
+    if (slot.kind == ggml_backend_dayan_slot_kind::elementwise_mul && !config.left_nb[0] && !config.right_nb[0] &&
+        config.ne[1] > 1 && config.ne[2] > 1 && config.right_ne[0] == config.ne[0] && config.right_ne[1] == config.ne[1] &&
+        config.right_ne[2] == 1 && config.right_ne[3] == 1 && width <= kDayanNativeTaskTileElements && width % 64 == 0) {
+        config.ne[0] = config.right_ne[0] = (uint32_t) width;
+        config.ne[1] = config.right_ne[1] = 1;
     }
     switch (slot.kind) {
         case ggml_backend_dayan_slot_kind::elementwise_mul: return parameters->add<mega::multiply>(config, left, right, output);
@@ -1413,7 +1472,9 @@ ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
     const bool debug = std::getenv("GGML_DAYAN_MEGA_DEBUG") != nullptr;
     for (const auto & graph : ggml_backend_dayan_mega_graphs) {
         const bool qwen2 = ggml_backend_dayan_mega_is_qwen2(graph.id);
-        if (qwen2 && !qwen2_enabled) {
+        const bool qwen4 = ggml_backend_dayan_mega_is_hc(graph.id) || ggml_backend_dayan_mega_is_qwen4_linear(graph.id) ||
+                           ggml_backend_dayan_mega_is_hc_ffn(graph.id) || graph.id == kDayanMegaQwen4Qsa;
+        if ((qwen2 && !qwen2_enabled) || (qwen4 && !runtime.single_core)) {
             continue;
         }
         ggml_backend_dayan_mega_context ctx = { slots, {} };
@@ -1435,9 +1496,19 @@ ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
             }
             continue;
         }
-        if (ggml_backend_dayan_mega_is_moe_ffn(graph.id) &&
-            (!runtime.single_core || !ggml_backend_dayan_mega_hc_boundary(ctx, begin, end))) {
-            continue;
+        if (ggml_backend_dayan_mega_is_moe_ffn(graph.id) || ggml_backend_dayan_mega_is_hc_ffn(graph.id)) {
+            size_t router = begin;
+            size_t repeat = end;
+            if (graph.id == kDayanMegaQwen4HcFfnDecode) {
+                router = ctx.indices[mega::Qwen4HcFfnDecode::router];
+                repeat = ctx.indices[mega::Qwen4HcFfnDecode::hc_expand];
+            } else if (graph.id == kDayanMegaQwen4HcFfnSum) {
+                router = ctx.indices[mega::Qwen4HcFfnSum::router];
+                repeat = ctx.indices[mega::Qwen4HcFfnSum::hc_expand];
+            }
+            if (!runtime.single_core || !ggml_backend_dayan_mega_hc_boundary(ctx, router, repeat)) {
+                continue;
+            }
         }
         if (!ggml_backend_dayan_mega_workspace(runtime, graph, ctx)) {
             continue;
@@ -1447,9 +1518,11 @@ ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
         for (size_t index = 0; index < graph.step_count; ++index) {
             const auto & step = graph.steps[index];
             const uint16_t first = parameters.next();
-            if (!step.pack(&parameters, ctx) || parameters.next() - first != step.argument_count) {
+            const bool unexpected_add = qwen4 && step.kind == ggml_backend_dayan_slot_kind::norm_pipeline &&
+                                        slots[ctx.indices[index]].nodes[0] != nullptr;
+            if (unexpected_add || !step.pack(&parameters, ctx) || parameters.next() - first != step.argument_count) {
                 packed = false;
-                if (debug && (qwen2 || graph.moe)) {
+                if (debug && (qwen2 || qwen4 || graph.moe)) {
                     const size_t position = ctx.indices[index];
                     const ggml_tensor * node = position != SIZE_MAX ? slots[position].nodes[0] : nullptr;
                     fprintf(stderr, "dayan-mega-debug: graph %u from slot %zu: step %zu did not pack (slot %zu kind %d node %s type %s)\n",
@@ -1463,7 +1536,7 @@ ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
         }
         if (packed && !parameters.finish()) {
             packed = false;
-            if (debug && (qwen2 || graph.moe)) {
+            if (debug && (qwen2 || qwen4 || graph.moe)) {
                 fprintf(stderr, "dayan-mega-debug: graph %u from slot %zu: parameter packet not complete\n",
                         (unsigned) graph.id, begin);
             }
@@ -1471,7 +1544,7 @@ ggml_backend_dayan_mega_result ggml_backend_dayan_try_qwen35_mega(
         if (!packed) {
             continue;
         }
-        if (debug && (qwen2 || graph.moe)) {
+        if (debug && (qwen2 || qwen4 || graph.moe)) {
             fprintf(stderr, "dayan-mega-debug: graph %u launches slots %zu..%zu (residual_pending=%d)\n",
                     (unsigned) graph.id, begin, end, ctx.residual_pending ? 1 : 0);
         }

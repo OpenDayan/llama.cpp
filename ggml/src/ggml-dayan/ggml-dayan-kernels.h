@@ -266,6 +266,7 @@ struct DayanSSMConvConfig {
     uint32_t flags;
     uint32_t neg_log2e_bits;
     uint32_t one_bits;
+    uint32_t qkv_stride; // Bytes per split input row, zero for dense rows.
 };
 
 enum : uint32_t {

@@ -125,8 +125,15 @@ int concat(const DayanConcatConfig * config, const void * left, const void * rig
     return 0;
 }
 
+int repeat(const DayanRepeatConfig * config, const void * input, void * output) {
+    ggml_dayan_matmul_detail::run_repeat(config, input, output);
+    return 0;
+}
+
 int copy(const DayanCopyConfig * config, const void * input, void * output) {
-    ggml_dayan_matmul_detail::run_copy(config, input, output);
+    if (config->elements != 0) {
+        ggml_dayan_matmul_detail::run_copy(config, input, output);
+    }
     return 0;
 }
 

@@ -76,7 +76,9 @@ The current fused component positions are:
 | `mul_mat_id_swiglu` / `mul_mat_id_geglu` | `[0]` and `[1]` expert MatMuls in GLU operand order, `[2]` GLU, `[3]` low-precision copy |
 | `norm_pipeline` | `[0]` optional residual add, `[1]` RMSNorm, `[2]` scale multiply, `[3]` optional low-precision copy |
 | `gated_output_projection` | `[0]` gate sigmoid, `[1]` attention/gate multiply, `[2]` output projection, `[3]` backing gate source needed by the launcher |
-| `ssm_conv_silu` | `[0]` SSM convolution, `[1]` SiLU |
+| `ssm_conv` / `ssm_conv_silu` | `[0]` SSM convolution, `[1]` optional SiLU, `[2]` split CONCAT, `[3]` split state CPY |
+
+Split convolution reads the state and QKV separately. `DayanSSMConvConfig::qkv_stride` is zero for dense rows or the byte pitch of a padded F32 view. Padded rows require one sequence, 2 to 64 tokens, unit element stride, a 64-byte aligned view offset and a 64-byte aligned pitch below 2^28 bytes. Keep the copy, consumer, lifetime and alias checks for both layouts.
 
 This table is a current implementation note. Recheck compiler and Host launch helpers before relying on it.
 

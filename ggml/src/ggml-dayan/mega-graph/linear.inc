@@ -19,6 +19,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+#ifndef MEGA_QKVZ
 MEGA_STEP(norm0, norm_pipeline, norm_pipeline, 1, required,
           pack(norm, at(norm0), ctx.residual_pending))
 #ifndef MEGA_RS_IN_PLACE
@@ -56,8 +57,9 @@ MEGA_STEP(move_s, copy, copy, 1, required,
 #endif
 #endif
 MEGA_STEP(conv, ssm_conv_silu, ssm_conv_split, 1, required,
-          pack(ssm_conv_split, at(conv)))
-#if defined(MEGA_RS_MOVE) || defined(MEGA_RS_IN_PLACE)
+          pack(ssm_conv, at(conv), true))
+#endif
+#if defined(MEGA_RS_MOVE) || defined(MEGA_RS_IN_PLACE) || defined(MEGA_QKVZ)
 MEGA_STEP(q_rms, rms_norm, rms_norm, 1, required,
           pack(rms_norm, at(q_rms)))
 MEGA_STEP(q_scale, scale, scale, 1, required,
@@ -85,7 +87,10 @@ MEGA_STEP(alpha_softplus, softplus, softplus, 1, required,
           pack(unary, at(alpha_softplus)))
 MEGA_STEP(alpha_mul, elementwise_mul, multiply, 1, required,
           pack(binary, at(alpha_mul)))
-#if defined(MEGA_MXFP4)
+#if defined(MEGA_QKVZ)
+MEGA_STEP(beta_copy, copy, copy, 1, optional,
+          ctx.missing(beta_copy) ? pack(noop_copy, at(beta_sigmoid)) : pack(copy, at(beta_copy)))
+#elif defined(MEGA_MXFP4)
 MEGA_STEP(beta, mul_mat, matmul_mxfp4, 1, required,
           pack(matmul, at(beta).nodes[0], nullptr, at(beta).nodes[0], 0))
 #else
@@ -104,6 +109,12 @@ MEGA_STEP(state_copy, copy, copy, 1, required,
           pack(copy, at(state_copy)))
 MEGA_STEP(gdn_norm, norm_pipeline, norm_pipeline, 1, required,
           pack(norm, at(gdn_norm), false))
+#if defined(MEGA_QKVZ)
+MEGA_STEP(z_copy, copy, copy, 1, optional,
+          ctx.missing(z_copy) ? pack(noop_copy, at(z_sigmoid)) : pack(copy, at(z_copy)))
+MEGA_STEP(z_sigmoid, sigmoid, sigmoid, 1, required,
+          pack(unary, at(z_sigmoid)))
+#else
 #if defined(MEGA_MXFP4)
 MEGA_STEP(z, mul_mat, matmul_mxfp4, 1, required,
           pack(matmul, at(z).nodes[0], nullptr, at(z).nodes[0], 0))
@@ -113,6 +124,7 @@ MEGA_STEP(z, mul_mat, matmul_bf16, 1, required,
 #endif
 MEGA_STEP(z_silu, silu, silu, 1, required,
           pack(unary, at(z_silu)))
+#endif
 MEGA_STEP(gate_mul, elementwise_mul, multiply, 1, required,
           pack(binary, at(gate_mul)))
 #endif

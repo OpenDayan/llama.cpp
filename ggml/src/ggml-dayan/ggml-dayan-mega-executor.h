@@ -87,6 +87,7 @@ int get_rows(const DayanRowsConfig * config, const void * input, const void * in
 int quantize_mxfp4(const DayanMxfp4Config * config, const void * input, void * output, void * scales);
 int matmul_mxfp4(const DayanMxfp4Config * config, const void * input, const void * input_scales, const void * weight, const void * weight_scales, const void * up, const void * up_scales, void * output, void * output_scales);
 int concat(const DayanConcatConfig * config, const void * left, const void * right, void * output);
+int repeat(const DayanRepeatConfig * config, const void * input, void * output);
 int copy(const DayanCopyConfig * config, const void * input, void * output);
 int ssm_conv(const DayanSSMConvConfig * config, const float * input, const float * weight, float * output);
 int ssm_conv_split(const DayanSSMConvConfig * config, const float * input, const float * weight, float * output, const float * current, float * state);

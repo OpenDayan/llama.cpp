@@ -19,8 +19,10 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+#ifndef MEGA_QSA
 MEGA_STEP(norm0, norm_pipeline, norm_pipeline, 1, required,
           pack(norm, at(norm0), ctx.residual_pending))
+#endif
 #if defined(MEGA_MXFP4)
 MEGA_STEP(input_copy, copy, quantize_mxfp4, 1, required,
           pack(quantize, at(input_copy)))

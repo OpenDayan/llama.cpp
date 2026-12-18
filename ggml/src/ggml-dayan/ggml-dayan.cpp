@@ -3255,6 +3255,7 @@ static int ggml_backend_dayan_ssm_conv(ggml_backend_dayan_context * ctx, const g
         (uint32_t) input->ne[0],  (uint32_t) input->ne[1],
         (uint32_t) output->ne[1], (uint32_t) input->ne[2],
         (uint32_t) weight->ne[0], slot.kind == ggml_backend_dayan_slot_kind::ssm_conv_silu ? 1U : 0U, 0, 0,
+        ggml_backend_dayan_ssm_qkv_stride(slot),
     };
     const float neg_log2e = -1.4426950408889634f;
     const float one       = 1.0f;
@@ -3672,6 +3673,10 @@ static int ggml_backend_dayan_mega_launch(void * context,
             ctx, tag && tag[0] ? tag :
                  graph == kDayanMegaQwen2DenseBf16Ffn || graph == kDayanMegaQwen2DenseBf16 ? "qwen2-mega" :
                  ggml_backend_dayan_mega_is_moe_ffn(graph) ? "moe-ffn" :
+                 ggml_backend_dayan_mega_is_hc_ffn(graph) ? "q4-ffn" :
+                 ggml_backend_dayan_mega_is_hc(graph) ? "q4-hc" :
+                 ggml_backend_dayan_mega_is_qwen4_linear(graph) ? "q4-linear" :
+                 graph == kDayanMegaQwen4Qsa ? "q4-qsa" :
                  kind.linear ? "q35-linear" : "q35-full-mega", &attrs);
         attrs.config = ctx->device->topology.launch(true);
         const auto launch = ctx->device->topology.cores == 1 ? qwen35_mega_1c : kind.moe ? qwen35_moe_mega : qwen35_dense_mega;

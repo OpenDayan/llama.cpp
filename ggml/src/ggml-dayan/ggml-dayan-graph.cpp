@@ -1821,6 +1821,24 @@ static void ggml_backend_dayan_set_norm_pipeline_outputs(const ggml_cgraph *    
     }
 }
 
+uint32_t ggml_backend_dayan_ssm_qkv_stride(const ggml_backend_dayan_graph_slot & slot) {
+    const ggml_tensor * concat = slot.nodes[2];
+    const ggml_tensor * qkv = concat ? concat->src[1]->src[0] : nullptr;
+    return qkv && !ggml_is_contiguous(qkv) ? (uint32_t) qkv->nb[1] : 0;
+}
+
+static bool ggml_backend_dayan_supports_split_qkv(const ggml_tensor * transpose) {
+    const ggml_tensor * qkv = transpose->src[0];
+    if (ggml_is_contiguous(qkv)) {
+        return true;
+    }
+    // A joint QKVZ projection leaves Z after each QKV row.
+    return qkv->view_src != nullptr && qkv->view_offs % 64 == 0 && qkv->ne[2] == 1 &&
+           qkv->ne[1] > 1 && qkv->ne[1] <= kDayanSSMConvTokenTile && qkv->nb[0] == sizeof(float) &&
+           qkv->nb[1] > (uint64_t) qkv->ne[0] * sizeof(float) && qkv->nb[1] < (1ULL << 28) && qkv->nb[1] % 64 == 0 &&
+           transpose->nb[0] == qkv->nb[1] && transpose->nb[1] == qkv->nb[0];
+}
+
 static void ggml_backend_dayan_fuse_ssm_conv(const ggml_cgraph * graph, ggml_backend_dayan_graph_plan * plan) {
     std::unordered_set<const ggml_tensor *> elided;
     for (auto & slot : plan->slots) {
@@ -1837,7 +1855,7 @@ static void ggml_backend_dayan_fuse_ssm_conv(const ggml_cgraph * graph, ggml_bac
         ggml_tensor * qkv = concat->src[1]->src[0];
         const int64_t history = conv->src[1]->ne[0] - 1;
         if (history < 1 || state->type != GGML_TYPE_F32 || qkv->type != GGML_TYPE_F32 ||
-            !ggml_is_contiguous(state) || !ggml_is_contiguous(qkv) || state->ne[0] != history ||
+            !ggml_is_contiguous(state) || !ggml_backend_dayan_supports_split_qkv(concat->src[1]) || state->ne[0] != history ||
             state->ne[1] != qkv->ne[0] || state->ne[2] != qkv->ne[2] || state->ne[3] != 1 || qkv->ne[3] != 1) {
             continue;
         }

@@ -246,8 +246,16 @@ static void run_binary_f32(const DayanBinaryConfig * config,
     const uint32_t tasks      = dayan_native_task_count(context);
     const bool repeated = binary_reusable_right(config) && !config->left_nb[0] &&
                           Constants::kVecLanes % config->right_ne[0] == 0;
-    if (repeated || (binary_same_shape(config) && !config->left_nb[0] && !config->right_nb[0])) {
-        const uint64_t tile = elementwise_tile_elements(config->elements, 3, context);
+    const uint64_t tile   = elementwise_tile_elements(config->elements, 3, context);
+    const uint64_t width  = config->ne[0];
+    const uint64_t stride = config->right_nb[0];
+    bool gather = false;
+    if constexpr (Operation == __tx_vec_vv_fp32_add<0, 0, 16, 0>) {
+        gather = stride && !context.tasks && tasks == 1 && config->ne[1] > 1 && config->ne[2] == 1 && config->ne[3] == 1 &&
+                 stride > width * sizeof(float) && stride <= kNormalizationLsuMaxStride && ((stride | (uintptr_t) right) & 63U) == 0 &&
+                 width % Constants::kVecLanes == 0 && tile % width == 0 && binary_same_shape(config);
+    }
+    if (repeated || (!config->left_nb[0] && (gather || (!stride && binary_same_shape(config))))) {
         const uint64_t bytes = tile * sizeof(float);
         const uint64_t first = (uint64_t) task * tile;
         if (first >= config->elements) {
@@ -257,13 +265,20 @@ static void run_binary_f32(const DayanBinaryConfig * config,
             binary_preload_right(config, right, uram + bytes);
         }
         long checksum = 0;
-        set_lsu_matrix<0>(checksum, 1, bytes, bytes, bytes);
+        // Gather complete right rows into the same tile. Flat loads and stores use only DIM0.
+        const uint64_t row_bytes = width * sizeof(float);
+        set_lsu_matrix<0>(checksum, 1, bytes, gather ? stride : bytes, gather ? row_bytes : bytes);
+        auto load_right = [&](uint64_t dest, uint64_t offset) {
+            if (gather) {
+                load_matrix<0>(row_bytes, (config->elements - offset) / width, row_bytes, tile / width,
+                               dest, (uintptr_t) right + offset / width * stride);
+            } else if (!repeated) {
+                load_matrix<0>((config->elements - offset) * sizeof(float), 1, bytes, 1, dest, (uintptr_t) (right + offset));
+            }
+        };
         load_matrix<0>((config->elements - first) * sizeof(float), 1, bytes, 1, uram,
                        (uint64_t) (uintptr_t) (left + first));
-        if (!repeated) {
-            load_matrix<0>((config->elements - first) * sizeof(float), 1, bytes, 1, uram + bytes,
-                           (uint64_t) (uintptr_t) (right + first));
-        }
+        load_right(uram + bytes, first);
         dayan_wait_lsu();
         for (uint64_t offset = first, generation = 0; offset < config->elements;
              offset += (uint64_t) tasks * tile, ++generation) {
@@ -274,10 +289,7 @@ static void run_binary_f32(const DayanBinaryConfig * config,
             if (next < config->elements) {
                 load_matrix<0>((config->elements - next) * sizeof(float), 1, bytes, 1, next_base,
                                (uint64_t) (uintptr_t) (left + next));
-                if (!repeated) {
-                    load_matrix<0>((config->elements - next) * sizeof(float), 1, bytes, 1, next_base + bytes,
-                                   (uint64_t) (uintptr_t) (right + next));
-                }
+                load_right(next_base + bytes, next);
             }
             ggml_dayan_vec_detail::configure_f32_tile(elements, repeated ? 0 : Constants::kVecBytes);
             constexpr long instructions = 4;

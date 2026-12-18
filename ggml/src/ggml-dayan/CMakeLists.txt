@@ -49,6 +49,9 @@ message(STATUS "ggml-dayan: Device API: ${DAYAN_DEVICE_INCLUDE_DIR}")
 
 set(DAYAN_MEGA_GRAPHS
     mega-graph/qwen35.inc
+    mega-graph/qwen4.inc
+    mega-graph/hc-mix.inc
+    mega-graph/hc-combine.inc
     mega-graph/linear.inc
     mega-graph/full.inc
     mega-graph/dense-ffn.inc

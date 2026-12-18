@@ -555,6 +555,9 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
         }
     }
     matrix.m *= group2 * group3;
+    const bool wide_n = Inference && Cores == 1 && Products == 1 && !HasEpilogue && InputLoader == nullptr &&
+                        InputScratchBytes == 0 && OutputBytes == sizeof(float) && Format::kMatDataType == BaseNPUInstBuilder::DT_BF16 &&
+                        ne2 == 1 && ne3 == 1;
     if constexpr (Inference && Products == 1 && !HasEpilogue &&
                   OutputBytes == sizeof(float) && InputLoader == nullptr) {
         // One activation row: nothing is worth sharing between cores.  With four cores each
@@ -578,7 +581,7 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
                 b_stride += skew;
             }
             const uint64_t a_bytes = matrix.k * sizeof(uint16_t);
-            int slice_n = 256;
+            int slice_n = wide_n && matrix.k == Constants::kTileK && fast_n >= 512 ? 512 : 256;
             int c_columns = 0;
             uint64_t b_bytes = 0;
             uint64_t c_bytes = 0;
@@ -716,6 +719,12 @@ static int run_matmul(const DayanMatmulConfig * config, const uint16_t * a, cons
     if (Inference && matrix.m < 32) {
         s.tile_m = (int) matrix.m;
         s.tile_n = Cores == 4 ? 1536 : 768;
+    } else if (wide_n && matrix.m <= 64 && matrix.n >= (matrix.m == 32 ? 256U : 768U) && matrix.k % Constants::kTileK == 0 &&
+               s.uram_bytes == 768U * 1024U && (s.physical & (Constants::kUramWindowStride - 1)) + s.uram_bytes <= Constants::kUramWindowStride) {
+        // With 64 rows, four 192-column slices and their accumulators fit in 768 KiB.
+        s.tile_n = 768;
+        // On one core, split_n rotates the B buffers across K steps without sharing A.
+        s.split_n = matrix.n < (uint64_t) s.tile_n;
     }
     const bool decode = Inference && Cores == 1 && Products == 1 && InputLoader == nullptr && matrix.m == 1 && matrix.k >= 1024;
     if (decode) {

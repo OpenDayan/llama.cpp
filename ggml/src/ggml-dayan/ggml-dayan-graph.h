@@ -160,6 +160,7 @@ bool ggml_backend_dayan_supports_gated_delta_net(const ggml_tensor * op);
 bool ggml_backend_dayan_supports_gate_cont(const ggml_tensor * op);
 bool ggml_backend_dayan_supports_gate_sigmoid(const ggml_tensor * op);
 bool ggml_backend_dayan_supports_gated_attention(const ggml_tensor * op);
+uint32_t ggml_backend_dayan_ssm_qkv_stride(const ggml_backend_dayan_graph_slot & slot);
 bool ggml_backend_dayan_supports_ssm_conv(const ggml_tensor * op);
 bool ggml_backend_dayan_supports_ssm_conv_silu(const ggml_tensor * op);
 

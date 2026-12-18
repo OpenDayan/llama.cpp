@@ -160,6 +160,11 @@ static inline void run_ssm_conv(const DayanSSMConvConfig * config,
                     state_output == nullptr && config->kernel_size > 1) {
         DAYAN_PARAMS_ERROR();
     }
+    DAYAN_PARAMS_IF(config->qkv_stride != 0 && (qkv == nullptr || config->sequences != 1 || config->tokens < 2 ||
+                    config->tokens > kDayanSSMConvTokenTile || config->qkv_stride <= (uint64_t) config->channels * sizeof(float) ||
+                    config->qkv_stride % 64 != 0 || (uint64_t) qkv % 64 != 0)) {
+        DAYAN_PARAMS_ERROR();
+    }
     static_assert(kDayanSSMConvTokenTile >= kDayanSSMConvMaxKernelSize, "SSM token tiles must cover the history");
 
     const uint64_t uram_address = native_uram(context);
@@ -219,11 +224,12 @@ static inline void run_ssm_conv(const DayanSSMConvConfig * config,
                 }
                 const uint32_t qkv_token = token_base == 0 ? 0 : token_base - history;
                 const uint32_t qkv_rows = input_rows - state_rows;
-                const float * source = qkv + ((uint64_t) sequence * config->tokens + qkv_token) * config->channels + channel_base;
+                const uint64_t qkv_stride = config->qkv_stride ? config->qkv_stride : (uint64_t) config->channels * sizeof(float);
+                const uint64_t source = (uint64_t) (qkv + channel_base) + ((uint64_t) sequence * config->tokens + qkv_token) * qkv_stride;
                 long checksum = 0;
-                set_lsu_matrix<0>(checksum, qkv_rows, row_stride, (uint64_t) config->channels * sizeof(float), row_stride);
+                set_lsu_matrix<0>(checksum, qkv_rows, row_stride, qkv_stride, row_stride);
                 load_matrix<0>((uint64_t) channel_count * sizeof(float), qkv_rows, row_stride, qkv_rows,
-                               input_uram + state_rows * row_stride, (uint64_t) source);
+                               input_uram + state_rows * row_stride, source);
             } else {
                 const float * source = input + ((uint64_t) sequence * config->channels + channel_base) * config->input_length + token_base;
                 load_ssm_transposed(input_uram, staging_uram, source, input_rows, channel_count, tile_elements,

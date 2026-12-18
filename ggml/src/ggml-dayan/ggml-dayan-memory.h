@@ -339,12 +339,13 @@ static inline bool memory_issue_linear_copy(uint64_t destination,
 template <long ElementLog2>
 static inline void memory_transpose_copy(uint64_t destination, uint64_t source, const uint32_t ne[4],
                                          const uint64_t input_nb[4], const uint64_t output_nb[4], const NativeContext & context = {}) {
-    constexpr uint32_t tile = 32;
+    constexpr uint32_t tile = ElementLog2 == 2 ? 128 : 32;
     constexpr uint32_t bytes = 1U << ElementLog2;
+    constexpr uint32_t block = 64 / bytes;
     constexpr uint32_t stride = tile * bytes;
     const uint64_t staging = native_uram(context);
     const uint64_t transposed = staging + tile * stride;
-    static_assert(2 * tile * stride <= DAYAN_NATIVE_TASK_URAM_BYTES, "Transpose tile exceeds URAM");
+    static_assert(2 * tile * stride <= NormalizationLayout::kTotalBytes, "Transpose tile exceeds URAM");
     for (uint32_t i3 = 0; i3 < ne[3]; ++i3) {
         for (uint32_t i2 = 0; i2 < ne[2]; ++i2) {
             for (uint32_t i0 = 0; i0 < ne[0]; i0 += tile) {
@@ -354,14 +355,14 @@ static inline void memory_transpose_copy(uint64_t destination, uint64_t source, 
                     const uint64_t src = source + i3 * input_nb[3] + i2 * input_nb[2] + i0 * input_nb[0] + i1 * bytes;
                     const uint64_t dst = destination + i3 * output_nb[3] + i2 * output_nb[2] + i0 * bytes + i1 * output_nb[1];
                     long checksum = 0;
-                    if (((src | input_nb[0]) & 63U) == 0 && rows % (64 / bytes) == 0 && columns % (64 / bytes) == 0) {
+                    if (((src | input_nb[0]) & 63U) == 0 && rows % block == 0 && columns % block == 0) {
                         set_lsu_matrix<0, true, ElementLog2>(checksum, rows, columns * bytes, input_nb[0], stride);
                         __tx_lsu_dma_d2u<0>(transposed, src);
                     } else {
                         set_lsu_matrix<0>(checksum, rows, stride, input_nb[0], stride);
                         load_matrix<0>(columns * bytes, rows, stride, rows, staging, src);
                         dayan_wait_lsu();
-                        set_lsu_matrix<0, true, ElementLog2>(checksum, tile, stride, stride, stride);
+                        set_lsu_matrix<0, true, ElementLog2>(checksum, align_up(rows, block), align_up(columns, block) * bytes, stride, stride);
                         __tx_lsu_dma_u2u<0>(transposed, staging);
                     }
                     dayan_wait_lsu();

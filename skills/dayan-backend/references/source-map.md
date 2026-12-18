@@ -60,7 +60,7 @@ Use this map to load only the source needed for a task. Search by symbol because
 | Gated Delta Net | `ggml-dayan-gated-delta-net.h` |
 | Layout operations | `ggml-dayan-layout.h` |
 | MatMul and fused GLU | `ggml-dayan-matmul.h` |
-| Copy, rows, repeat, set | `ggml-dayan-memory.h` |
+| Copy, rows, repeat, set | `ggml-dayan-memory.h`: `memory_transpose_copy()` uses 128 x 128 tiles for F32/I32 and 32 x 32 for F16/BF16 |
 | MoE routing helpers | `ggml-dayan-moe.h` |
 | Native W4A4 grouped experts | `ggml-dayan-moe.h`: `run_moe_sort()`, `run_mul_mat_id_mxfp4_grouped()`; `ggml-dayan-mxfp4.h`: `run_grouped()` |
 | MXFP4 MoE Q8 activation packing | `ggml-dayan-moe.h`: `pack_mxfp4_moe_q8_activation()`, `moe_q8_round()`, `moe_q8_plane()` |
@@ -88,8 +88,8 @@ Do not use a different kernel repository as the API reference.
 | `ggml-dayan-flash-attention.h` | FlashAttention, attention projection, dense model test, decode replay |
 | `ggml-dayan-attention.h` | Attention projection, FlashAttention if layout changes, dense model test |
 | `ggml-dayan-gated-delta-net.h` | Gated Delta Net, dense model test |
-| `ggml-dayan-conv.h` | `test-dayan-graph ssm-conv`, full graph suite, dense model test |
-| Common elementwise/memory/layout helpers | Focused selector, full graph suite, decode replay when a hot signature changes |
+| `ggml-dayan-conv.h` | `test-dayan-graph ssm-conv`, `test-dayan-graph ssm-split`, full graph suite, dense model test |
+| Common elementwise/memory/layout helpers | `test-dayan-graph concat` for transpose copies, affected selector, full graph suite, decode replay when a hot signature changes |
 | Host buffer or slot resource code | Full graph suite, affected pipelines, dense model test, trace replay |
 
 ## Performance tooling

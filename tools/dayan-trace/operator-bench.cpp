@@ -594,7 +594,7 @@ int main(int argc, char ** argv) {
         } else if (op == "ssm_conv") {
             const uint32_t channels = spec.value("channels", 6144U), kernel = spec.value("kernel", 4U);
             if (channels == 0 || channels > 65536 || kernel == 0 || kernel > 63) { throw std::runtime_error("invalid convolution shape"); }
-            DayanSSMConvConfig config{m + kernel - 1, channels, m, 1, kernel, 1, float_bits(-1.4426950408889634f), float_bits(1.0f)};
+            DayanSSMConvConfig config{m + kernel - 1, channels, m, 1, kernel, 1, float_bits(-1.4426950408889634f), float_bits(1.0f), 0};
             attrs.config = topology.launch(false, dayan_ssm_conv_task_count(config.channels, config.tokens, config.sequences, topology.cores));
             auto cfg = device.upload(&config, sizeof(config));
             auto a = device.input((size_t) config.input_length * config.channels, 1.0f / 64);

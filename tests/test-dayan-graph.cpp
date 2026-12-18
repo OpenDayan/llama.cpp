@@ -2365,7 +2365,8 @@ static int run_ssm_conv_case(ggml_backend_t dayan,
 }
 
 static int run_ssm_conv_split_case(ggml_backend_t dayan, ggml_backend_t cpu, int64_t kernel, int64_t tokens,
-                                   int64_t channels, int64_t sequences, bool fanout = false) {
+                                   int64_t channels, int64_t sequences, int64_t padding = 0, int64_t offset = 0,
+                                   bool expect_split = true, bool fanout = false) {
     constexpr int graph_size = 64;
     ggml_context_ptr contexts[2];
     ggml_backend_buffer_ptr buffers[2];
@@ -2375,7 +2376,7 @@ static int run_ssm_conv_split_case(ggml_backend_t dayan, ggml_backend_t cpu, int
     ggml_tensor * outputs[2];
     ggml_backend_t backends[] = { cpu, dayan };
     std::vector<float> initial((kernel - 1) * channels * sequences), weights(kernel * channels);
-    std::vector<float> qkv(tokens * channels * sequences);
+    std::vector<float> qkv(tokens * (channels + padding) * sequences);
     std::vector<int32_t> indices(sequences);
     for (size_t i = 0; i < initial.size(); ++i) { initial[i] = ((int) (i % 31) - 15) / 32.0f; }
     for (size_t i = 0; i < weights.size(); ++i) { weights[i] = ((int) (i % 17) - 8) / 64.0f; }
@@ -2385,11 +2386,15 @@ static int run_ssm_conv_split_case(ggml_backend_t dayan, ggml_backend_t cpu, int
         contexts[b].reset(ggml_init(params));
         auto * ctx = contexts[b].get();
         states[b] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (kernel - 1) * channels, sequences);
-        inputs[b] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, tokens, sequences);
+        inputs[b] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels + padding, tokens, sequences);
+        auto * current = inputs[b];
+        if (padding) {
+            current = ggml_view_3d(ctx, inputs[b], channels, tokens, sequences, inputs[b]->nb[1], inputs[b]->nb[2], offset * sizeof(float));
+        }
         auto * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kernel, channels);
         auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sequences);
         auto * history = ggml_reshape_3d(ctx, ggml_get_rows(ctx, states[b], ids), kernel - 1, channels, sequences);
-        auto * concat = ggml_concat(ctx, history, ggml_transpose(ctx, inputs[b]), 0);
+        auto * concat = ggml_concat(ctx, history, ggml_transpose(ctx, current), 0);
         auto * last = ggml_view_3d(ctx, concat, kernel - 1, channels, sequences, concat->nb[1], concat->nb[2], tokens * sizeof(float));
         auto * copy = ggml_cpy(ctx, last, states[b]);
         outputs[b] = ggml_silu(ctx, ggml_ssm_conv(ctx, concat, weight));
@@ -2405,7 +2410,7 @@ static int run_ssm_conv_split_case(ggml_backend_t dayan, ggml_backend_t cpu, int
             int split = 0;
             if (!get_plan || !get_plan(graphs[b], [](const ggml_backend_dayan_graph_plan_slot * slot, void * count) {
                 if (std::strcmp(slot->kernel, "ssm_conv_split_f32_1c") == 0) { ++*(int *) count; }
-            }, &split) || split != (fanout ? 0 : 1)) { return fail("unexpected split convolution plan"); }
+            }, &split) || split != (int) expect_split) { return fail("unexpected split convolution plan"); }
         }
         buffers[b].reset(ggml_backend_alloc_ctx_tensors(ctx, backends[b]));
         if (!buffers[b]) { return fail("split convolution allocation failed"); }
@@ -2427,15 +2432,16 @@ static int run_ssm_conv_split_case(ggml_backend_t dayan, ggml_backend_t cpu, int
             ggml_backend_tensor_get(expected, ref.data(), 0, ggml_nbytes(expected));
             ggml_backend_tensor_get(actual, got.data(), 0, ggml_nbytes(actual));
             for (size_t i = 0; i < ref.size(); ++i) {
-                if (!std::isfinite(got[i]) || std::abs(got[i] - ref[i]) > (state ? 0.0f : 1e-5f)) {
+                if (!std::isfinite(ref[i]) || !std::isfinite(got[i]) || std::abs(got[i] - ref[i]) > (state ? 0.0f : 1e-5f)) {
                     return fail(state ? "split convolution state mismatch" : "split convolution output mismatch");
                 }
                 max_abs = std::max(max_abs, std::abs(got[i] - ref[i]));
             }
         }
     }
-    std::printf("SSM split kernel=%lld tokens=%lld channels=%lld sequences=%lld fanout=%d rounds=2 max_abs=%g state=exact\n",
-                (long long) kernel, (long long) tokens, (long long) channels, (long long) sequences, fanout, max_abs);
+    std::printf("SSM split kernel=%lld tokens=%lld channels=%lld sequences=%lld padding=%lld offset=%lld split=%d fanout=%d rounds=2 max_abs=%g state=exact\n",
+                (long long) kernel, (long long) tokens, (long long) channels, (long long) sequences,
+                (long long) padding, (long long) offset, expect_split, fanout, max_abs);
     return 0;
 }
 
@@ -2487,6 +2493,42 @@ static int run_concat_layout_case(ggml_backend_t dayan, ggml_type type, int axis
         if (observed != expected) { return fail("concat layout mismatch"); }
     }
     std::printf("concat type=%s axis=%d transpose=%d aligned=%d exact\n", ggml_type_name(type), axis, transpose, aligned);
+    return 0;
+}
+
+static int run_concat_transpose_case(ggml_backend_t dayan, int channels, int tokens, int offset, ggml_type type = GGML_TYPE_F32) {
+    constexpr int graph_size = 16;
+    constexpr int history = 9;
+    ggml_init_params params = { ggml_tensor_overhead() * graph_size + ggml_graph_overhead_custom(graph_size, false), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    auto * state = ggml_new_tensor_2d(ctx.get(), type, history, channels);
+    auto * source = ggml_new_tensor_2d(ctx.get(), type, channels + offset, tokens);
+    auto * view = ggml_view_2d(ctx.get(), source, channels, tokens, source->nb[1], offset * sizeof(uint32_t));
+    auto * joined = ggml_concat(ctx.get(), state, ggml_transpose(ctx.get(), view), 0);
+    auto * transposed = ggml_transpose(ctx.get(), joined);
+    auto * output = type == GGML_TYPE_F32 ? ggml_cont(ctx.get(), transposed) : ggml_cpy(ctx.get(), transposed, ggml_dup_tensor(ctx.get(), transposed));
+    auto * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), dayan));
+    if (!buffer) { return fail("concat transpose allocation failed"); }
+    std::vector<uint32_t> data(ggml_nelements(joined)), result(data.size());
+    for (auto * input : { state, source }) {
+        std::vector<uint32_t> values(ggml_nelements(input));
+        for (size_t i = 0; i < values.size(); ++i) { values[i] = (input == state ? 0xbf800000U : 0x3f800000U) + i; }
+        ggml_backend_tensor_set(input, values.data(), 0, ggml_nbytes(input));
+    }
+    if (ggml_backend_graph_compute(dayan, graph) != GGML_STATUS_SUCCESS) { return fail("concat transpose compute failed"); }
+    ggml_backend_tensor_get(joined, data.data(), 0, ggml_nbytes(joined));
+    ggml_backend_tensor_get(output, result.data(), 0, ggml_nbytes(output));
+    for (int t = 0; t < history + tokens; ++t) {
+        for (int c = 0; c < channels; ++c) {
+            const uint32_t expected = t < history ? 0xbf800000U + c * history + t : 0x3f800000U + (t - history) * (channels + offset) + offset + c;
+            if (data[c * (history + tokens) + t] != expected || result[t * channels + c] != expected) {
+                return fail("concat transpose mismatch");
+            }
+        }
+    }
+    std::printf("concat transpose type=%s channels=%d tokens=%d offset=%d exact\n", ggml_type_name(type), channels, tokens, offset);
     return 0;
 }
 
@@ -3078,7 +3120,15 @@ int main(int argc, char ** argv) {
                run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 1024, 6144, 1) ||
                run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 69, 130, 2) ||
                run_ssm_conv_split_case(dayan.get(), cpu.get(), 63, 5, 33, 3) ||
-               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 5, 130, 1, true);
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 5, 130, 1, 0, 0, false, true) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 32, 8192, 1, 4096) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 2, 130, 1, 30, 16) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 64, 130, 1, 30) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 65, 130, 1, 30, 0, false) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 5, 130, 2, 30, 0, false) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 5, 130, 1, 29, 0, false) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 5, 130, 1, 30, 1, false) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 5, 130, 1, 30, 0, false, true);
     }
     if (argc == 2 && std::strcmp(argv[1], "concat") == 0) {
         for (auto type : { GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16 }) {
@@ -3088,7 +3138,18 @@ int main(int argc, char ** argv) {
                     run_concat_layout_case(dayan.get(), type, axis, true)) { return 1; }
             }
         }
-        return 0;
+        return run_concat_transpose_case(dayan.get(), 8192, 1, 0) ||
+               run_concat_transpose_case(dayan.get(), 8192, 32, 0) ||
+               run_concat_transpose_case(dayan.get(), 512, 7, 0) ||
+               run_concat_transpose_case(dayan.get(), 519, 35, 1) ||
+               run_concat_transpose_case(dayan.get(), 1025, 55, 3) ||
+               run_concat_transpose_case(dayan.get(), 1024, 64, 0) ||
+               run_concat_transpose_case(dayan.get(), 513, 65, 1) ||
+               run_concat_transpose_case(dayan.get(), 7, 5, 3) ||
+               run_concat_transpose_case(dayan.get(), 127, 128, 1) ||
+               run_concat_transpose_case(dayan.get(), 128, 128, 0) ||
+               run_concat_transpose_case(dayan.get(), 257, 145, 2) ||
+               run_concat_transpose_case(dayan.get(), 777, 16, 1, GGML_TYPE_I32);
     }
     if (argc == 2 && std::strcmp(argv[1], "ssm-conv") == 0) {
         return run_ssm_conv_cases(dayan.get());

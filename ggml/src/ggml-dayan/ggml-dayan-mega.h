@@ -49,6 +49,18 @@ struct ggml_backend_dayan_mega_result {
     bool   borrowed_residual = false;
 };
 
+inline bool ggml_backend_dayan_mega_is_hc_ffn(uint16_t id) {
+    return id == kDayanMegaQwen4HcFfnDecode || id == kDayanMegaQwen4HcFfnSum;
+}
+
+inline bool ggml_backend_dayan_mega_is_hc(uint16_t id) {
+    return id == kDayanMegaQwen4HcMix || id == kDayanMegaQwen4HcCombine;
+}
+
+inline bool ggml_backend_dayan_mega_is_qwen4_linear(uint16_t id) {
+    return id == kDayanMegaQwen4LinearDecode || id == kDayanMegaQwen4LinearPrefill || id == kDayanMegaQwen4LinearTail;
+}
+
 inline bool ggml_backend_dayan_mega_is_moe_ffn(uint16_t id) {
     return id == kDayanMegaMoeFfnDecode || id == kDayanMegaMoeFfnSum;
 }

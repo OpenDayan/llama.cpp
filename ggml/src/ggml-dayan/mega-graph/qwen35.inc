@@ -203,3 +203,5 @@ MEGA_GRAPH_BEGIN(MoeFfnSum, kDayanMegaMoeFfnSum, true, false)
 MEGA_GRAPH_END()
 #undef MEGA_MOE_SUM
 #undef MEGA_MOE_FFN_ONLY
+
+#include "qwen4.inc"
