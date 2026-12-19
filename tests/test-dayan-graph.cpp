@@ -2366,7 +2366,7 @@ static int run_ssm_conv_case(ggml_backend_t dayan,
 
 static int run_ssm_conv_split_case(ggml_backend_t dayan, ggml_backend_t cpu, int64_t kernel, int64_t tokens,
                                    int64_t channels, int64_t sequences, int64_t padding = 0, int64_t offset = 0,
-                                   bool expect_split = true, bool fanout = false) {
+                                   bool expect_split = true, bool fanout = false, bool in_place = false) {
     constexpr int graph_size = 64;
     ggml_context_ptr contexts[2];
     ggml_backend_buffer_ptr buffers[2];
@@ -2393,7 +2393,8 @@ static int run_ssm_conv_split_case(ggml_backend_t dayan, ggml_backend_t cpu, int
         }
         auto * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kernel, channels);
         auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sequences);
-        auto * history = ggml_reshape_3d(ctx, ggml_get_rows(ctx, states[b], ids), kernel - 1, channels, sequences);
+        auto * state = in_place ? states[b] : ggml_get_rows(ctx, states[b], ids);
+        auto * history = ggml_reshape_3d(ctx, state, kernel - 1, channels, sequences);
         auto * concat = ggml_concat(ctx, history, ggml_transpose(ctx, current), 0);
         auto * last = ggml_view_3d(ctx, concat, kernel - 1, channels, sequences, concat->nb[1], concat->nb[2], tokens * sizeof(float));
         auto * copy = ggml_cpy(ctx, last, states[b]);
@@ -2439,9 +2440,9 @@ static int run_ssm_conv_split_case(ggml_backend_t dayan, ggml_backend_t cpu, int
             }
         }
     }
-    std::printf("SSM split kernel=%lld tokens=%lld channels=%lld sequences=%lld padding=%lld offset=%lld split=%d fanout=%d rounds=2 max_abs=%g state=exact\n",
+    std::printf("SSM split kernel=%lld tokens=%lld channels=%lld sequences=%lld padding=%lld offset=%lld split=%d fanout=%d in_place=%d rounds=2 max_abs=%g state=exact\n",
                 (long long) kernel, (long long) tokens, (long long) channels, (long long) sequences,
-                (long long) padding, (long long) offset, expect_split, fanout, max_abs);
+                (long long) padding, (long long) offset, expect_split, fanout, in_place, max_abs);
     return 0;
 }
 
@@ -3118,6 +3119,9 @@ int main(int argc, char ** argv) {
     if (argc == 2 && std::strcmp(argv[1], "ssm-split") == 0) {
         return run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 1, 6144, 1) ||
                run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 1024, 6144, 1) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 65, 130, 1, 0, 0, true, false, true) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 1024, 64, 1, 0, 0, true, false, true) ||
+               run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 1024, 6144, 1, 0, 0, true, false, true) ||
                run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 69, 130, 2) ||
                run_ssm_conv_split_case(dayan.get(), cpu.get(), 63, 5, 33, 3) ||
                run_ssm_conv_split_case(dayan.get(), cpu.get(), 4, 5, 130, 1, 0, 0, false, true) ||

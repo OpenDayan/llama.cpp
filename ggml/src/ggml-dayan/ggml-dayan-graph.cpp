@@ -1898,9 +1898,8 @@ static void ggml_backend_dayan_fuse_ssm_conv(const ggml_cgraph * graph, ggml_bac
         const ggml_tensor * destination = copy->view_src != nullptr ? copy->view_src : copy;
         const ggml_tensor * state_root = state->view_src != nullptr ? state->view_src : state;
         const ggml_tensor * qkv_root = qkv->view_src != nullptr ? qkv->view_src : qkv;
-        // With one token tile each worker reads its history before it writes the same channels.
-        const bool in_place = destination == state_root && copy->view_offs == state->view_offs &&
-                              qkv->ne[1] <= kDayanSSMConvTokenTile && qkv->ne[2] == 1;
+        // The kernel processes token tiles in order within each in-place channel shard.
+        const bool in_place = destination == state_root && copy->view_offs == state->view_offs && qkv->ne[2] == 1;
         bool compatible = (destination != state_root || in_place) && destination != qkv_root;
         bool before_conv = false;
         for (int i = 0; i < graph->n_nodes; ++i) {

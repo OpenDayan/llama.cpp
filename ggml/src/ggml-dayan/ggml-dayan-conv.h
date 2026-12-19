@@ -178,9 +178,14 @@ static inline void run_ssm_conv(const DayanSSMConvConfig * config,
     const uint32_t token_tile = config->tokens < kDayanSSMConvTokenTile ? config->tokens : kDayanSSMConvTokenTile;
     const uint64_t channel_groups = ((uint64_t) config->channels + Constants::kVecLanes - 1U) / Constants::kVecLanes;
     const uint32_t channel_tasks = channel_groups < tasks ? (uint32_t) channel_groups : tasks;
+    // In place, one worker per channel shard must read the history before writing it.
+    const uint32_t active_tasks = update_state && input == state_output ? channel_tasks : tasks;
+    if (task >= active_tasks) {
+        return;
+    }
     const uint32_t channel_task = task % channel_tasks;
     const uint32_t row_task = task / channel_tasks;
-    const uint32_t row_tasks = (tasks - 1U - channel_task) / channel_tasks + 1U;
+    const uint32_t row_tasks = (active_tasks - 1U - channel_task) / channel_tasks + 1U;
     const uint64_t channel_begin = channel_groups * channel_task / channel_tasks * Constants::kVecLanes;
     const uint64_t channel_limit = channel_groups * (channel_task + 1U) / channel_tasks * Constants::kVecLanes;
     const uint64_t channel_end = channel_limit < config->channels ? channel_limit : config->channels;
